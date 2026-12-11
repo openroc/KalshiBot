@@ -88,6 +88,11 @@ logging:
   # How often (seconds) one "what am I watching and why did I not alert" line
   # per asset is written. 0 turns those lines off.
   watch_summary_s: 60
+  # A suppressed alert (already alerted in this window, cooldown, hourly cap)
+  # is logged at most once per this many seconds. The engine evaluates 5
+  # times a second, so without this the same line would be printed 5 times
+  # a second. The reason is always repeated immediately when it changes.
+  suppress_log_s: 60
 
 # -----------------------------------------------------------------------------
 # Assets

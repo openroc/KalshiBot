@@ -14,7 +14,8 @@ class Alerter:
     """Sends alerts, enforces cooldowns and watches take-profit targets."""
 
     def __init__(self, telegram: TelegramClient, log: AlertLog, global_cooldown: float = 60.0,
-                 paper: bool = False, max_alerts_per_hour: int = 0):
+                 paper: bool = False, max_alerts_per_hour: int = 0,
+                 suppress_log_interval: float = 60.0):
         self.telegram = telegram
         self.log = log
         self.global_cooldown = global_cooldown
@@ -23,6 +24,11 @@ class Alerter:
         self.paper = paper
         #: rolling cap of alerts per asset (0 = unlimited)
         self.max_alerts_per_hour = int(max_alerts_per_hour or 0)
+        #: The engine evaluates 5 times a second, so an unchanged suppression
+        #: reason would be printed 5 times a second. The reason is printed
+        #: once and then only repeated every N seconds (or when it changes).
+        self.suppress_log_interval = max(0.0, float(suppress_log_interval))
+        self._suppressed: Dict[str, Tuple[str, float]] = {}
         self._window_fired: Dict[str, float] = {}   # asset:setup:ticker -> ts
         self._last_alert: Dict[str, float] = {}     # asset:setup -> ts
         self._alert_times: Dict[str, List[float]] = {}  # asset -> timestamps
@@ -55,7 +61,7 @@ class Alerter:
         now = now if now is not None else time.time()
         allowed, reason = self.can_fire(alert, now)
         if not allowed:
-            print(f"[alert] suppressed {alert.key}: {reason}")
+            self._log_suppression(alert.key, reason, now)
             return False
 
         text = format_alert(alert, notes)
@@ -73,6 +79,23 @@ class Alerter:
         self.log.add(alert, notes)
         print(f"[alert] {'sent' if sent else 'NOT SENT'}: {alert.key} {alert.direction} @ {alert.ask}c")
         return sent
+
+    def _log_suppression(self, key: str, reason: str, now: float) -> None:
+        """Print a suppressed alert, but not once per evaluation tick.
+
+        The engine runs 5 times a second, so an alert that stays suppressed
+        would print the same line 5 times a second and bury the log. The
+        reason is printed once, then repeated only every
+        ``suppress_log_interval`` seconds - or immediately when it changes,
+        because a different reason means something new happened.
+        """
+        previous = self._suppressed.get(key)
+        if previous is not None:
+            last_reason, last_printed = previous
+            if last_reason == reason and (now - last_printed) < self.suppress_log_interval:
+                return
+        self._suppressed[key] = (reason, now)
+        print(f"[alert] suppressed {key}: {reason}")
 
     # -- take profit --------------------------------------------------------
     async def check_take_profits(self, asset: str, snap: MarketSnapshot) -> List[Alert]:
@@ -140,6 +163,8 @@ class Alerter:
         prefix = f"{asset}:"
         for key in [k for k in self._window_fired if k.startswith(prefix) and k.endswith(f":{ticker}")]:
             self._window_fired.pop(key, None)
+        for key in [k for k in self._suppressed if k.startswith(prefix) and k.endswith(f":{ticker}")]:
+            self._suppressed.pop(key, None)
 
     # -- health -------------------------------------------------------------
     async def health(self, name: str, healthy: bool, lines: List[str],

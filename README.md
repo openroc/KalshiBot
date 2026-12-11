@@ -81,7 +81,15 @@ metals session hours — without it `zoneinfo` cannot resolve
 `America/New_York` and the bot cannot tell market hours from closed
 hours. If you borrow another project's virtualenv, install
 `requirements.txt` into it first (`pip install -r requirements.txt`), or
-the bot will warn `timezone 'America/New_York' is unavailable`.
+the bot will warn `timezone 'America/New_York' is unavailable`. Check
+with:
+
+```bash
+python -c "import sys, zoneinfo; print(sys.executable); print(zoneinfo.ZoneInfo('America/New_York'))"
+```
+
+If that last line raises, the interpreter you are about to run is missing
+`tzdata` — fix it there, not in a different environment.
 
 ### `.env`
 
@@ -380,6 +388,13 @@ no Telegram token the alerts only exist there, so this is the file to tail:
 ```powershell
 Get-Content logs\bot.log -Wait -Tail 20
 ```
+
+**Suppressed alerts are logged at most once a minute** — the engine
+evaluates five times a second, so an alert that stays suppressed ("already
+alerted in this window", "global cooldown", "hourly cap reached") would
+otherwise print the same line five times a second and bury everything else.
+The reason is printed once, repeated every `logging.suppress_log_s`
+(default 60 s), and printed again immediately whenever it changes.
 
 **CSV log** — `logs/alerts.csv`, one row per alert:
 

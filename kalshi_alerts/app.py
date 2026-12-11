@@ -135,6 +135,7 @@ class AlertBot:
             global_cooldown=float(config.bot("global_cooldown_seconds", 60)),
             paper=paper,
             max_alerts_per_hour=int(config.risk("max_alerts_per_hour", 0) or 0),
+            suppress_log_interval=float(config.logging("suppress_log_s", 60)),
         )
         self.commands = CommandHandler(
             config,

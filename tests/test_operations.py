@@ -104,6 +104,82 @@ class HourlyCapTests(unittest.TestCase):
         self.assertTrue(asyncio.run(run()))
 
 
+class SuppressionLogTests(unittest.TestCase):
+    """A suppressed alert must not print once per evaluation tick.
+
+    The engine evaluates 5 times a second, so an alert that stays
+    suppressed would otherwise fill the log with the same line.
+    """
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = AlertLog(Path(self.tmp.name) / "alerts.csv")
+        self.telegram = _Telegram()
+        self.alerter = Alerter(self.telegram, self.log, global_cooldown=0,
+                               suppress_log_interval=60)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _capture(self, fn):
+        """Run a function and return everything it printed."""
+        import contextlib
+        import io
+
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            result = fn()
+            if hasattr(result, "__await__"):
+                import asyncio
+
+                asyncio.run(result)
+        return buffer.getvalue()
+
+    def test_an_unchanged_reason_is_printed_once(self):
+        import asyncio
+
+        async def run():
+            await self.alerter.fire(make_alert(ticker="A"), now=NOW)
+            # The same alert in the same window is suppressed from now on.
+            for i in range(20):
+                await self.alerter.fire(make_alert(ticker="A"), now=NOW + 1 + i * 0.2)
+
+        output = self._capture(run)
+        self.assertEqual(output.count("suppressed"), 1)
+
+    def test_the_reason_is_repeated_after_the_interval(self):
+        import asyncio
+
+        async def run():
+            await self.alerter.fire(make_alert(ticker="A"), now=NOW)
+            await self.alerter.fire(make_alert(ticker="A"), now=NOW + 1)
+            await self.alerter.fire(make_alert(ticker="A"), now=NOW + 61)
+
+        output = self._capture(run)
+        self.assertEqual(output.count("suppressed"), 2)
+
+    def test_a_changed_reason_is_printed_immediately(self):
+        # The same key can change its reason (for example from the global
+        # cooldown to the hourly cap). A new reason means something new
+        # happened, so it must not wait for the interval.
+        def run():
+            self.alerter._log_suppression("gold:dip:T-1", "global cooldown, 30s left", NOW)
+            self.alerter._log_suppression("gold:dip:T-1", "hourly cap reached (20/h)", NOW + 1)
+
+        output = self._capture(run)
+        self.assertEqual(output.count("suppressed"), 2)
+        self.assertIn("global cooldown", output)
+        self.assertIn("hourly cap", output)
+
+    def test_the_suppression_state_is_dropped_with_the_window(self):
+        self.alerter._suppressed["gold:dip:T-1"] = ("already alerted in this window", NOW)
+        self.alerter.forget_window("gold", "T-1")
+        self.assertNotIn("gold:dip:T-1", self.alerter._suppressed)
+
+
 class AlertsCommandTests(unittest.TestCase):
     def test_alerts_command_lists_the_journal(self):
         import tempfile
