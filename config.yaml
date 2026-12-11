@@ -28,6 +28,10 @@ bot:
   # Minimum number of minutes left in the contract before we stop opening new
   # alerts (setup specific windows still apply on top of this).
   min_minutes_left_to_alert: 1.0
+  # How many price ticks are kept per asset in memory. With the 200 ms Lazer
+  # feed that is 5 ticks per second, so 60 000 ticks cover ~3.3 hours - the
+  # trend filter needs 60 minutes of history before it can decide.
+  price_history_maxlen: 60000
 
 health:
   # A feed is considered stale when no update arrived for this long.

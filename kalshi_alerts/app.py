@@ -45,12 +45,14 @@ class _Tee:
     """Write to the console and to the log file at the same time.
 
     The bot reports everything with ``print``; without the tee the rotating
-    log file would stay empty.
+    log file would stay empty. The handler is kept (not its stream) because
+    a rotating handler swaps its stream when it rolls over - writing to a
+    stale stream would silently stop the log.
     """
 
-    def __init__(self, original, handle):
+    def __init__(self, original, handler):
         self.original = original
-        self.handle = handle
+        self.handler = handler
 
     def write(self, text: str) -> int:
         try:
@@ -58,16 +60,17 @@ class _Tee:
         except Exception:  # pragma: no cover
             pass
         try:
-            self.handle.write(text)
+            stream = self.handler.stream
+            stream.write(text)
             # The file stream is block-buffered: flush it, otherwise the log
             # stays empty until the buffer fills up.
-            self.handle.flush()
+            stream.flush()
         except Exception:  # pragma: no cover
             pass
         return len(text)
 
     def flush(self) -> None:
-        for stream in (self.original, self.handle):
+        for stream in (self.original, self.handler.stream):
             try:
                 stream.flush()
             except Exception:  # pragma: no cover
@@ -104,7 +107,12 @@ class AlertBot:
         self.paper = paper
         self.send_telegram = send_telegram and not paper
 
-        self.price_history = PriceHistory()
+        # The price buffer has to cover the longest lookback the filters use
+        # (the trend filter needs 60 minutes). With the 200 ms Lazer feed that
+        # is 18 000 ticks, so the buffer is generous on purpose.
+        self.price_history = PriceHistory(
+            maxlen=int(config.bot("price_history_maxlen", 60000))
+        )
         self.odds_history = OddsHistory()
         self.schedules = ScheduleCache()
         self.dxy_cache = DxyCache()
@@ -217,11 +225,11 @@ class AlertBot:
     async def price_loop(self, runtime: AssetRuntime) -> None:
         """Poll the configured price source for one asset."""
         session = await self.session()
-        # The websocket source pushes prices into a cache, so it can be read
+        # The websocket sources push prices into a cache, so it can be read
         # as often as the engine ticks; the REST sources are polled slower.
         if runtime.source.name in ("goldapi", "yahoo"):
             interval = 2.0
-        elif runtime.source.name == "pyth_ws":
+        elif runtime.source.name in ("pyth_ws", "pyth_lazer"):
             interval = 0.2
         else:
             interval = 1.0
@@ -338,10 +346,31 @@ class AlertBot:
             if updated.open_time is None:
                 updated.open_time = snapshot.open_time
             updated.event_ticker = snapshot.event_ticker
+            # The websocket order book is more precise than the ticker frame:
+            # both sides are bids, so yes_ask = 100 - best no bid.
+            self._apply_order_book(updated)
             runtime.snapshot = updated
             runtime.last_market_fetch = time.time()
             self.odds_history.add(updated)
             self.recorder and self.recorder.market(runtime.name, updated)
+
+    def _apply_order_book(self, snapshot: MarketSnapshot) -> None:
+        """Fold the local order book into the snapshot (asks and bids)."""
+        if self.stream is None:
+            return
+        book = self.stream.books.get(snapshot.ticker)
+        if book is None:
+            return
+        yes_bid, yes_ask = book.yes_bid(), book.yes_ask()
+        no_bid, no_ask = book.no_bid(), book.no_ask()
+        if yes_bid is not None:
+            snapshot.yes_bid = yes_bid
+        if yes_ask is not None:
+            snapshot.yes_ask = yes_ask
+        if no_bid is not None:
+            snapshot.no_bid = no_bid
+        if no_ask is not None:
+            snapshot.no_ask = no_ask
 
     # -- strategy engine ----------------------------------------------------
     async def evaluate_loop(self) -> None:
@@ -570,7 +599,7 @@ class AlertBot:
         logging.getLogger().setLevel(logging.INFO)
         # The bot reports with print(), so tee stdout into the same file.
         if not isinstance(sys.stdout, _Tee):
-            sys.stdout = _Tee(sys.stdout, handler.stream)
+            sys.stdout = _Tee(sys.stdout, handler)
         print(f"[log] writing to {path} (rotates at {max_mb} MB, keeps {backups} files)")
 
     async def run(self) -> None:

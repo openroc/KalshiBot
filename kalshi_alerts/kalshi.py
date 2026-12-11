@@ -44,6 +44,7 @@ import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import aiohttp
 import websockets
@@ -343,10 +344,16 @@ class KalshiClient:
             self._owns_session = True
         return self._session
 
-    def _headers(self) -> Dict[str, str]:
+    def _headers(self, api_path: str = "") -> Dict[str, str]:
+        """Headers for one REST request.
+
+        ``api_path`` is the full path of the request (e.g.
+        ``/trade-api/v2/markets``) - the signature covers exactly that path,
+        so it has to be the one that is actually requested.
+        """
         headers = {"Accept": "application/json"}
         if self.signer is not None:
-            headers.update(self.signer.headers("GET", "/trade-api/v2/markets"))
+            headers.update(self.signer.headers("GET", api_path or "/trade-api/v2/markets"))
         elif self.bearer:
             headers["Authorization"] = f"Bearer {self.bearer}"
         elif self.api_key:
@@ -364,11 +371,13 @@ class KalshiClient:
 
         session = await self.session()
         url = f"{self.base_url}{path}"
+        # The signature must cover the path that is actually requested.
+        api_path = urlparse(url).path or path
         try:
             async with session.get(
                 url,
                 params=params,
-                headers=self._headers(),
+                headers=self._headers(api_path),
                 proxy=self.proxy,
             ) as resp:
                 if resp.status != 200:

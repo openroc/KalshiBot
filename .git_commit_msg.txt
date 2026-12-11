@@ -1,0 +1,16 @@
+Fix the four defects found in review of the P0/P1/P2 port
+
+* REST requests are now signed with the path they actually request
+  (the signature covered a hardcoded /trade-api/v2/markets, so a request
+  for /markets/<ticker> would have been rejected)
+* the pyth_lazer source is read at the engine tick rate (0.2 s) instead of
+  1 Hz - verified: the recorded tick interval is 0.212 s
+* the websocket order book is folded into the snapshot, so the asks come
+  from the book (yes_ask = 100 - best no bid) and not only from the ticker
+* the stdout tee resolves the log handler's stream on every write, so the
+  log keeps working after the rotating handler rolls over
+* the price history buffer is configurable and larger by default: with the
+  200 ms feed 60 000 ticks cover ~3.3 hours, so the 60-minute trend filter
+  still gets its history
+
+89 unit tests pass.

@@ -178,6 +178,45 @@ class SignerTests(unittest.TestCase):
         self.assertTrue(headers["KALSHI-ACCESS-SIGNATURE"])
         self.assertTrue(headers["KALSHI-ACCESS-TIMESTAMP"].isdigit())
 
+    def test_the_signature_covers_the_requested_path(self):
+        """Every REST call must be signed with its own path."""
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        from kalshi_alerts.kalshi import KalshiClient
+
+        key = ed25519.Ed25519PrivateKey.generate()
+        pem = key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("utf-8")
+        client = KalshiClient()
+        client.signer = type("S", (), {"headers": lambda self, m, p: {"path": p}})()
+
+        headers = client._headers("/trade-api/v2/markets/KXGOLD15M-1")
+        self.assertEqual(headers["path"], "/trade-api/v2/markets/KXGOLD15M-1")
+
+
+class LogTeeTests(unittest.TestCase):
+    def test_the_tee_resolves_the_stream_at_write_time(self):
+        """A rotating handler swaps its stream - the tee must follow it."""
+        import io
+
+        from kalshi_alerts.app import _Tee
+
+        class FakeHandler:
+            def __init__(self):
+                self.stream = io.StringIO()
+
+        handler = FakeHandler()
+        tee = _Tee(io.StringIO(), handler)
+        tee.write("first\n")
+        rotated = io.StringIO()
+        handler.stream = rotated          # the handler rolled over
+        tee.write("second\n")
+        self.assertEqual(rotated.getvalue(), "second\n")
+
 
 if __name__ == "__main__":
     unittest.main()
