@@ -33,6 +33,22 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore
 
+#: Names of the timezones we already complained about (one warning each).
+_TZ_WARNED: set = set()
+
+
+def _warn_missing_tz(tz_name: str) -> None:
+    """Warn once per timezone that the IANA database is unavailable."""
+    if tz_name in _TZ_WARNED:
+        return
+    _TZ_WARNED.add(tz_name)
+    print(
+        f"[schedule] timezone {tz_name!r} is unavailable (no IANA database and "
+        "the 'tzdata' package is not installed) - the session hours cannot be "
+        "applied, so the bot stays alert-active instead of gating on wrong "
+        "hours. Fix: pip install tzdata"
+    )
+
 #: ``HHMM`` where ``2400`` is a legal value meaning "end of day".
 _HHMM_RE = re.compile(r"^(\d{2})(\d{2})$")
 
@@ -131,13 +147,22 @@ def parse_schedule(schedule: str) -> Schedule:
     return result
 
 
-def _local_time(dt_utc: datetime, tz_name: str) -> datetime:
+def _local_time(dt_utc: datetime, tz_name: str) -> Optional[datetime]:
+    """Convert UTC to the schedule's timezone.
+
+    Returns ``None`` when the timezone cannot be resolved. That happens on
+    Windows (and on slim containers) when the IANA database is missing and the
+    ``tzdata`` package is not installed. Silently falling back to UTC would
+    shift every session window by the timezone offset - five hours for
+    America/New_York - and would gate the bot on the wrong hours, so the
+    caller fails open instead (see :func:`is_market_open`).
+    """
     if ZoneInfo is None:
-        return dt_utc.astimezone(timezone.utc)
+        return None
     try:
         return dt_utc.astimezone(ZoneInfo(tz_name))
     except Exception:
-        return dt_utc.astimezone(timezone.utc)
+        return None
 
 
 def _in_windows(local: datetime, windows: Optional[Sequence[Window]]) -> bool:
@@ -164,6 +189,11 @@ def is_market_open(
         return True  # unknown schedule -> fail open
     now = now or datetime.now(timezone.utc)
     local = _local_time(now, parsed.tz or tz_name)
+    if local is None:
+        # The timezone database is missing: we cannot know the session hours.
+        # Fail open (alert rather than stay silent) and say so once.
+        _warn_missing_tz(parsed.tz or tz_name)
+        return True
 
     key = local.strftime("%m%d")
     if key in parsed.exceptions:
@@ -188,6 +218,8 @@ def next_open_time(
         return None
     now = now or datetime.now(timezone.utc)
     local = _local_time(now, parsed.tz or tz_name)
+    if local is None:
+        return None
     for minutes_ahead in range(0, horizon_hours * 60, 5):
         candidate = local + timedelta(minutes=minutes_ahead)
         if is_market_open(schedule, tz_name, candidate.astimezone(timezone.utc)):
@@ -207,6 +239,8 @@ def next_close_time(
         return None
     now = now or datetime.now(timezone.utc)
     local = _local_time(now, parsed.tz or tz_name)
+    if local is None:
+        return None
     for minutes_ahead in range(0, horizon_hours * 60, 5):
         candidate = local + timedelta(minutes=minutes_ahead)
         if not is_market_open(schedule, tz_name, candidate.astimezone(timezone.utc)):

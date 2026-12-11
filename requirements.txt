@@ -5,3 +5,5 @@ aiohttp>=3.9,<4          # async HTTP (Kalshi REST, Telegram Bot API, DXY, macro
 websockets>=12.0         # async websockets (Kalshi market_ticker stream, Pyth Hermes stream)
 PyYAML>=6.0              # config.yaml parsing
 python-dotenv>=1.0       # .env loading
+tzdata>=2024.1           # IANA timezone database for zoneinfo (Windows / slim containers)
+                          # without it the metals session hours cannot be applied

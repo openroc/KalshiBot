@@ -83,5 +83,36 @@ class MarketOpenTests(unittest.TestCase):
         self.assertIsNotNone(closing)
 
 
+class MissingTimezoneDatabaseTests(unittest.TestCase):
+    """Without the IANA database the bot must not gate on UTC hours.
+
+    On Windows (and slim containers) ``zoneinfo`` raises when the IANA
+    database and the ``tzdata`` package are both missing. Silently treating
+    the New York session hours as UTC shifts every window by five hours, so
+    the bot fails open instead - it keeps alerting rather than going silent
+    on the wrong hours.
+    """
+
+    def test_market_open_fails_open_without_a_timezone_database(self):
+        import kalshi_alerts.schedule as schedule_module
+
+        original = schedule_module.ZoneInfo
+        schedule_module.ZoneInfo = None
+        try:
+            # 22:00 UTC would be inside the 17:00-18:00 New York break; with
+            # no timezone data we cannot know that, so we stay alert-active.
+            self.assertTrue(
+                is_market_open(REAL_SCHEDULE, "America/New_York", at("2026-01-05 22:00"))
+            )
+            self.assertIsNone(
+                next_open_time(REAL_SCHEDULE, "America/New_York", at("2026-01-10 12:00"))
+            )
+            self.assertIsNone(
+                next_close_time(REAL_SCHEDULE, "America/New_York", at("2026-01-05 15:00"))
+            )
+        finally:
+            schedule_module.ZoneInfo = original
+
+
 if __name__ == "__main__":
     unittest.main()
