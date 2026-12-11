@@ -1,0 +1,32 @@
+[Unit]
+Description=Kalshi 15-minute metals alert bot (alert only - never places trades)
+Documentation=https://github.com/your-account/kalshi-alerts
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Dedicated unprivileged user; change to your own user if you prefer.
+User=kalshibot
+Group=kalshibot
+WorkingDirectory=/opt/kalshi-alerts
+# Secrets (Telegram token, chat id, API keys) live here, mode 600.
+EnvironmentFile=/opt/kalshi-alerts/.env
+ExecStart=/opt/kalshi-alerts/venv/bin/python -m kalshi_alerts
+Restart=always
+RestartSec=10
+# Give the process a moment to finish sending a Telegram alert on shutdown.
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kalshi-alerts
+
+# --- Hardening (the bot only needs outbound network access) -------------------
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/kalshi-alerts/logs /opt/kalshi-alerts/state
+
+[Install]
+WantedBy=multi-user.target

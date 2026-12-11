@@ -1,0 +1,211 @@
+# =============================================================================
+# Kalshi 15-minute Metals Alert Bot — configuration
+# -----------------------------------------------------------------------------
+# Every threshold in this file can also be changed at runtime with
+#   /set <asset> <setting> <value>
+# and toggled on/off with
+#   /toggle <asset> <setup|filter> <on|off>
+# Runtime changes are written to state/runtime_state.json and survive restarts.
+#
+# To add a brand new 15-minute series later (BTC, S&P 500, crude oil, ...):
+# copy one "assets:" block, change `series_ticker` + `pyth_feed_id` (or set
+# `price_source: goldapi` / `goldprice` / `yahoo` for a non-Pyth series) and
+# change `label`. No code edit.
+# =============================================================================
+
+bot:
+  # Human friendly timezone used for "metals trading hours" and log stamps.
+  timezone: America/New_York
+  # Seconds between Kalshi REST polls used to (a) discover the current contract
+  # and (b) fall back to polling if the websocket is unavailable.
+  market_poll_seconds: 2.0
+  # How often the strategy engine evaluates setups (seconds). 0.2s = 5 Hz,
+  # comfortably inside the "alert within 1 second" requirement.
+  evaluate_interval_seconds: 0.2
+  # Alert once at most every N seconds per (asset, setup) pair, even across
+  # contract rollovers. The per-window cooldown is a hard rule on top of this.
+  global_cooldown_seconds: 60
+  # Minimum number of minutes left in the contract before we stop opening new
+  # alerts (setup specific windows still apply on top of this).
+  min_minutes_left_to_alert: 1.0
+
+health:
+  # A feed is considered stale when no update arrived for this long.
+  stale_after_seconds: 45
+  # Send a Telegram message when a feed dies / recovers.
+  notify_on_disconnect: true
+  # Also notify when a market rolls over to a new contract.
+  notify_on_rollover: true
+
+telegram:
+  # Poll interval for the Telegram control channel (long polling).
+  poll_interval_seconds: 3.0
+  # Max alerts sent per minute (protects against a runaway loop / spam).
+  max_alerts_per_minute: 20
+
+# -----------------------------------------------------------------------------
+# Assets
+# -----------------------------------------------------------------------------
+assets:
+
+  gold:
+    enabled: true
+    label: "GOLD 15M"
+    # Kalshi 15-minute series ticker for gold.
+    series_ticker: KXGOLD15M
+    # Pyth feed used by Kalshi to settle these contracts
+    # (Metal.XAU/USD on the Pyth network).
+    pyth_feed_id: 765d2ba906dbc32ca17cc11f5310a89e9ee1f6420508c63861f2f8ba4ee34bb2
+    # Which price feed to use: pyth_ws | pyth | goldapi | goldprice | yahoo.
+    # "pyth_ws" is the Pyth Hermes websocket (push based, lowest latency) and
+    # is the settlement source - the price Kalshi settles with.
+    # "pyth" is the same feed over REST (1 request/second).
+    # Since the Pyth Core upgrade the Hermes endpoints answer 401 without a
+    # key, so when PYTH_API_KEY is missing from .env the bot transparently
+    # falls back to the keyless "goldapi" source (spot XAU/USD, refreshed
+    # every few seconds) so the bot keeps working for free.
+    price_source: pyth_ws
+    # Only alert while the underlying metal market is open (Pyth's own session
+    # schedule is used as the source of truth).
+    respect_trading_hours: true
+
+    # ---- shared parameters -------------------------------------------------
+    params:
+      # Max price (in cents) we are willing to pay for the cheap side.
+      # Used by Setup A (dip reversal) and Setup C (overreaction fade).
+      max_entry_cents: 15
+      # Setup A — Dip Reversal
+      dip:
+        min_minutes_left: 4
+        max_minutes_left: 8
+        bounce_pct: 0.1          # percent bounce required inside the lookback
+        bounce_lookback_s: 60
+      # Setup B — Momentum Scalp
+      momentum:
+        move_pct: 0.08          # percent move of the underlying price
+        lookback_s: 45
+        odds_move_max_cents: 5  # odds must NOT have caught up yet
+        min_minutes_left: 5
+        max_minutes_left: 12
+        take_profit_cents: 12   # +12c on the contract price
+      # Setup C — Overreaction Fade
+      fade:
+        min_minutes_left: 10
+        spike_pct: 0.15         # percent distance past the target price
+        extreme_yes_cents: 85   # YES >= 85c  -> buy NO cheap side
+        extreme_no_cents: 15    # YES <= 15c  -> buy YES cheap side
+
+    setups:
+      dip:      { enabled: true }
+      momentum: { enabled: true }
+      fade:     { enabled: true }
+
+    filters:
+      # Higher timeframe trend (1H by default, 4H by editing lookback_minutes).
+      trend:
+        enabled: true
+        lookback_minutes: 60
+        min_history_minutes: 20   # need this much history before trusting it
+        # Which alert directions this filter applies to.
+        applies_to: [dip_buy_yes]
+        # -1 = only allow alerts in a downtrend, 1 = only in an uptrend,
+        #  0 = no restriction, "same" = direction must follow the trend.
+        allowed_trend: 1
+      # Gold/silver correlation check.
+      correlation:
+        enabled: false
+        # confirm = the other metal must move in the same direction
+        # diverge = the two metals must NOT be strongly correlated
+        mode: confirm
+        window_minutes: 30
+        min_samples: 60
+        max_abs_corr: 0.9
+      # US dollar index (DXY) direction.
+      dxy:
+        enabled: false
+        lookback_minutes: 15
+        max_change_pct: 0.15      # max DXY move we consider "neutral"
+        # true  = DXY must not move against the alert direction
+        # false = only block when DXY moves more than max_change_pct
+        require_agreement: false
+
+  silver:
+    enabled: true
+    label: "SILVER 15M"
+    series_ticker: KXSILVER15M
+    pyth_feed_id: f2fb02c32b055c805e7238d628e5e9dadef274376114eb1f012337cabe93871e
+    price_source: pyth_ws
+    respect_trading_hours: true
+
+    params:
+      max_entry_cents: 15
+      dip:
+        min_minutes_left: 4
+        max_minutes_left: 8
+        bounce_pct: 0.1
+        bounce_lookback_s: 60
+      momentum:
+        move_pct: 0.08
+        lookback_s: 45
+        odds_move_max_cents: 5
+        min_minutes_left: 5
+        max_minutes_left: 12
+        take_profit_cents: 12
+      fade:
+        min_minutes_left: 10
+        spike_pct: 0.15
+        extreme_yes_cents: 85
+        extreme_no_cents: 15
+
+    setups:
+      dip:      { enabled: true }
+      momentum: { enabled: true }
+      fade:     { enabled: true }
+
+    filters:
+      trend:
+        enabled: true
+        lookback_minutes: 60
+        min_history_minutes: 20
+        applies_to: [dip_buy_yes]
+        allowed_trend: 1
+      correlation:
+        enabled: false
+        mode: confirm
+        window_minutes: 30
+        min_samples: 60
+        max_abs_corr: 0.9
+      dxy:
+        enabled: false
+        lookback_minutes: 15
+        max_change_pct: 0.15
+        require_agreement: false
+
+# -----------------------------------------------------------------------------
+# Optional add-ons (see README for details and prices)
+# -----------------------------------------------------------------------------
+addons:
+  # Add-on 1 — economic news / macro event filter.
+  # Source: https://api.cev-os.com/v1/macro-calendar (keyless, official BLS /
+  # BEA / Census / DOL / Fed release schedules).
+  macro_calendar:
+    enabled: false
+    base_url: "https://api.cev-os.com/v1/macro-calendar"
+    # Only these event types matter for gold/silver. Add/remove freely.
+    events: [cpi, fomc_decision, employment_situation, ppi, retail_sales, nonfarm_payrolls]
+    # Minutes before / after the release during which alerts are suppressed.
+    block_before_minutes: 15
+    block_after_minutes: 15
+    # Refetch the calendar this often (seconds).
+    refresh_seconds: 900
+
+  # Add-on 2 — COMEX gold/silver futures as an extra confirmation signal.
+  # Requires a provider key in .env (provider: massive / databento / goldprice).
+  comex:
+    enabled: false
+    provider: massive
+    gold_symbol: "GC"
+    silver_symbol: "SI"
+    # Reject alerts when the futures move disagrees with the spot move.
+    require_agreement: false
+    max_divergence_pct: 0.05

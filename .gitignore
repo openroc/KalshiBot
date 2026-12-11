@@ -1,0 +1,21 @@
+# Runtime state (persisted /toggle + /set changes). Safe to delete, the bot
+# will fall back to the defaults in config.yaml.
+state/
+*.json
+*.jsonl
+*.csv
+logs/
+data/
+
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local packaging artifact (rebuild with Compress-Archive; not source)
+kalshi-alerts-bot.zip

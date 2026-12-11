@@ -1,0 +1,7 @@
+# Runtime dependencies for the Kalshi 15-minute metals alert bot.
+# All are pure-python / prebuilt wheels; no compiler needed on a VPS.
+
+aiohttp>=3.9,<4          # async HTTP (Kalshi REST, Telegram Bot API, DXY, macro calendar)
+websockets>=12.0         # async websockets (Kalshi market_ticker stream, Pyth Hermes stream)
+PyYAML>=6.0              # config.yaml parsing
+python-dotenv>=1.0       # .env loading
