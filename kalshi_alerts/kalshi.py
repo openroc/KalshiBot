@@ -86,6 +86,16 @@ class KalshiReadOnlyError(RuntimeError):
     """Raised when code tries to call a non read-only endpoint."""
 
 
+def _is_auth_error(exc: BaseException) -> bool:
+    """True when a websocket handshake was rejected because of the credentials.
+
+    ``websockets`` reports this as ``InvalidStatus`` with the HTTP status in
+    the message, so the check works on the text, not on a specific class.
+    """
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return "401" in text or "403" in text or "unauthorized" in text or "forbidden" in text
+
+
 def normalize_proxy(raw: Optional[str]) -> Optional[str]:
     """Clean up a proxy URL and check that it is usable.
 
@@ -501,9 +511,12 @@ class OrderBook:
 class KalshiStream:
     """Low-latency websocket stream with auto reconnect.
 
-    Subscribes to the public read channels only. When API credentials are
-    configured the handshake is signed; otherwise the socket simply fails and
-    the bot falls back to REST polling.
+    Subscribes to the public read channels only. The 2026 Kalshi websocket
+    requires *signed* handshake headers, so it only works when
+    ``KALSHI_API_KEY_ID`` + ``KALSHI_PRIVATE_KEY`` are configured. Without
+    them the stream is simply not started: the bot says so once and keeps
+    working on the REST polling path (which also carries the YES/NO
+    quotes), instead of spamming a 401 every few seconds.
     """
 
     def __init__(self, client: KalshiClient, on_tick, ws_url: str = WS_URL):
@@ -517,14 +530,37 @@ class KalshiStream:
         self._task: Optional[asyncio.Task] = None
         self._stop = False
         self._req_id = 0
+        #: True when the stream gave up (no credentials / rejected handshake).
+        self.disabled = False
+        self.disabled_reason: Optional[str] = None
+        #: Probe mode connects even without credentials.
+        self.force_connect = False
 
     def set_tickers(self, tickers: List[str]) -> None:
         self.tickers = list(tickers)
 
-    def start(self) -> None:
+    def start(self, force: bool = False) -> None:
+        """Start the stream.
+
+        ``force=True`` connects even without credentials - the probe uses it
+        to show the real handshake error instead of skipping the check.
+        """
+        if self.disabled:
+            return
+        self.force_connect = force
         if self._task is None or self._task.done():
             self._stop = False
             self._task = asyncio.create_task(self._run())
+
+    def disable(self, reason: str) -> None:
+        """Stop trying to connect and remember why (shown in the log)."""
+        if self.disabled:
+            return
+        self.disabled = True
+        self.disabled_reason = reason
+        self.connected = False
+        self.last_error = reason
+        print(f"[kalshi] {reason}")
 
     async def stop(self) -> None:
         self._stop = True
@@ -548,7 +584,22 @@ class KalshiStream:
             headers["Authorization"] = f"Bearer {self.client.api_key}"
         return headers
 
+    def has_credentials(self) -> bool:
+        """True when the handshake can be signed or authorised."""
+        return bool(
+            getattr(self.client, "signer", None)
+            or getattr(self.client, "bearer", None)
+            or getattr(self.client, "api_key", "")
+        )
+
     async def _run(self) -> None:
+        if not self.has_credentials() and not self.force_connect:
+            self.disable(
+                "websocket needs signed headers (KALSHI_API_KEY_ID + "
+                "KALSHI_PRIVATE_KEY); continuing with REST polling. "
+                "The key only buys faster updates."
+            )
+            return
         backoff = 1.0
         while not self._stop:
             try:
@@ -572,6 +623,15 @@ class KalshiStream:
                 self.last_error = f"{type(exc).__name__}: {exc}"[:200]
                 if self._stop:
                     break
+                # A rejected handshake (401/403) will not fix itself by
+                # retrying - stop and let the REST path carry the bot.
+                if _is_auth_error(exc):
+                    self.disable(
+                        "websocket handshake rejected ("
+                        f"{self.last_error}) - the key is missing or wrong; "
+                        "continuing with REST polling"
+                    )
+                    return
                 print(f"[ws] disconnected: {self.last_error} - retry in {backoff:.0f}s")
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30.0)

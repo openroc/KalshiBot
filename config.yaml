@@ -59,6 +59,10 @@ kalshi:
   # usually cannot). KALSHI_PROXY / HTTPS_PROXY in .env override this.
   # Example: "http://127.0.0.1:7890" (a Clash/v2ray "mixed" port).
   proxy: ""
+  # The 2026 websocket handshake needs signed headers (KALSHI_API_KEY_ID +
+  # KALSHI_PRIVATE_KEY). Without them the bot logs one notice and stays on
+  # the REST polling path (bot.market_poll_seconds), which also carries the
+  # YES/NO quotes.
 
 # -----------------------------------------------------------------------------
 # Risk valves - protection against feed glitches and spam

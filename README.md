@@ -76,6 +76,13 @@ python -m kalshi_alerts            # live run
 python -m unittest discover -s tests
 ```
 
+**Use the project's own venv.** `tzdata` is a hard requirement for the
+metals session hours — without it `zoneinfo` cannot resolve
+`America/New_York` and the bot cannot tell market hours from closed
+hours. If you borrow another project's virtualenv, install
+`requirements.txt` into it first (`pip install -r requirements.txt`), or
+the bot will warn `timezone 'America/New_York' is unavailable`.
+
 ### `.env`
 
 ```ini
@@ -84,8 +91,15 @@ TELEGRAM_CHAT_ID=987654321          # from @userinfobot — only this id may con
 PYTH_API_KEY=                       # optional, see "Price sources"
 KALSHI_API_KEY_ID=                  # optional, for the signed websocket handshake
 KALSHI_PRIVATE_KEY=                 # optional, one PEM line (keep the \n escapes)
-KALSHI_PROXY=http://127.0.0.1:7890  # optional, only if Kalshi is blocked for you
+KALSHI_PROXY=http://127.0.0.1:1080  # needed if Kalshi is blocked for you
 ```
+
+**If Kalshi is blocked on your network** (typical from mainland China):
+set `KALSHI_PROXY` to your local proxy's mixed port — e.g.
+`http://127.0.0.1:1080` (Clash/v2ray) or `http://127.0.0.1:7890`. The value
+is used for the REST calls *and* the websocket. Use an `http://` URL;
+`socks5://` additionally needs `pip install python-socks`. Without a proxy
+every Kalshi call times out and the bot finds no contract.
 
 **Getting the Telegram chat id:** message `@userinfobot` from your own
 account; it replies with your numeric id. The bot only accepts commands from
@@ -205,16 +219,25 @@ where the signature covers `"{timestamp_ms}GET/trade-api/ws/v2"`. Put
 escapes) in `.env`. REST market data is public and works without a key — only
 the websocket needs one.
 
+**Without that key the bot does not fight the server.** An unsigned handshake
+comes back as HTTP 401; the bot logs **one** line and switches to the REST
+polling path (`bot.market_poll_seconds`, default 2 s) instead of retrying
+every few seconds. The REST market payload carries the same YES/NO quotes, so
+every setup keeps working — you only lose the live order book and the
+sub-second quote updates.
+
 **If Kalshi is unreachable from your machine** (a mainland-China connection
 usually is): put a proxy in `.env` or `config.yaml` —
 
 ```ini
-KALSHI_PROXY=http://127.0.0.1:7890
+KALSHI_PROXY=http://127.0.0.1:1080
 ```
 
 The proxy is used for the REST calls **and** the websocket. Use an `http://`
 proxy (Clash/v2ray "mixed" port); `socks5://` needs `pip install python-socks`
 for the websocket. Otherwise run the bot on a VPS outside the mainland.
+`--check` prints the proxy that is actually in effect, so you can confirm the
+value was picked up.
 
 ---
 
@@ -568,26 +591,31 @@ real money:
   closes and holidays).
 * All unit tests pass, including the read-only guarantee and the 2026
   payload parsing.
+* **The Kalshi API *is* reachable from this machine — through a local proxy.**
+  With `KALSHI_PROXY=http://127.0.0.1:1080` the probe returned the live
+  15-minute contracts for both metals on 2026-12-11, and the parser read
+  them correctly straight from the payload: gold `KXGOLD15M-26DEC111100-00`,
+  `floor_strike` 3696.33, YES 76 ¢; silver `KXSILVER15M-26DEC111100-00`,
+  `floor_strike` 42.939, YES 75 ¢. The 2026 payload handling is therefore
+  confirmed against the real API, not just against a fixture.
 
 **Needs your one-time check on the VPS:**
 
-* **The Kalshi API was unreachable from the development machine** (all
-  Kalshi hosts time out here), so the *live* JSON of a 15-minute market was
-  never confirmed against the real API. The parser now follows the **2026
-  payload** (`floor_strike` / `cap_strike`, `*_dollars` price strings,
-  ISO-8601 timestamps, `volume_fp`, and a `series_ticker` injected from the
-  series we asked for) and also accepts the old shape. Run this once on the
-  VPS:
+* **The websocket handshake is rejected without a key** (HTTP 401) — that is
+  expected and handled: the bot logs one notice and stays on REST polling.
+  If you want the live order book, create a read-only key at
+  kalshi.com → Settings → API Keys and put `KALSHI_API_KEY_ID` +
+  `KALSHI_PRIVATE_KEY` in `.env`. Run the probe to see the difference:
 
   ```bash
   cd /opt/kalshi-alerts
   sudo -u kalshibot venv/bin/python -m kalshi_alerts --probe --ws-seconds 15
   ```
 
-  It prints the raw market object and tells you which field the target price
-  came from. If the target price is `NOT FOUND`, paste the raw object into
-  `parse_target_price()` in `kalshi_alerts/kalshi.py` — it is a two-line
-  change — and re-run the probe.
+  It prints the raw market object, the field the target price came from, and
+  whether the websocket connected. If the target price is `NOT FOUND`, paste
+  the raw object into `parse_target_price()` in `kalshi_alerts/kalshi.py` — it
+  is a two-line change — and re-run the probe.
 * **If Kalshi is blocked from your machine**, set `KALSHI_PROXY` (see
   "Kalshi access") or run the bot on a VPS outside the mainland.
 * **Pyth live prices need an API key** (`401` without one). **Resolved 2026-12-11:**
@@ -608,6 +636,9 @@ real money:
 | Symptom | Fix |
 |---|---|
 | No alerts at all | `/status` — it shows the contract, the price and whether the metals session is open. Check `journalctl -u kalshi-alerts -f`. |
+| `TimeoutError` on every Kalshi call | The Kalshi hosts are blocked for you: set `KALSHI_PROXY=http://127.0.0.1:<your mixed port>` in `.env`, or run on a VPS outside the mainland. `--check` prints the proxy that is in effect. |
+| `timezone 'America/New_York' is unavailable` | `tzdata` is not installed in the interpreter you are running: `pip install -r requirements.txt` (or `pip install tzdata`). Without it the bot cannot tell market hours from closed hours. |
+| `websocket handshake rejected (401)` | Expected without a Kalshi key. The bot stays on REST polling and still sees the quotes. Add `KALSHI_API_KEY_ID` + `KALSHI_PRIVATE_KEY` for the live order book. |
 | "Contract: (none open right now)" | The series has no live 15-minute contract (outside the session, weekend, or the series ticker is wrong). |
 | Alerts stop around 17:00 ET | Expected: that is the daily metals break, taken from Pyth's own schedule. |
 | `401 unauthorized` from Pyth | Missing `PYTH_API_KEY`; the bot falls back to gold-api automatically. |

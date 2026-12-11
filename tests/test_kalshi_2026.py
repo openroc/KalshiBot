@@ -198,6 +198,80 @@ class SignerTests(unittest.TestCase):
         self.assertEqual(headers["path"], "/trade-api/v2/markets/KXGOLD15M-1")
 
 
+class StreamFallbackTests(unittest.TestCase):
+    """The websocket needs signed headers; without them the bot stays on REST.
+
+    The 2026 Kalshi websocket rejects an unsigned handshake with HTTP 401.
+    Retrying that every few seconds floods the log and hides real problems,
+    so the stream must disable itself once and say why.
+    """
+
+    def _client(self, **kwargs):
+        from kalshi_alerts.kalshi import KalshiClient
+
+        client = KalshiClient(api_key=kwargs.pop("api_key", ""), **kwargs)
+        client.signer = kwargs.pop("signer", None)
+        client.bearer = kwargs.pop("bearer", None)
+        return client
+
+    def test_without_credentials_the_stream_is_not_started(self):
+        import asyncio
+
+        from kalshi_alerts.kalshi import KalshiStream
+
+        client = self._client()
+        stream = KalshiStream(client, on_tick=None)
+        asyncio.run(stream._run())
+        self.assertTrue(stream.disabled)
+        self.assertIn("REST polling", stream.disabled_reason or "")
+
+    def test_with_credentials_the_stream_stays_enabled(self):
+        import asyncio
+
+        from kalshi_alerts.kalshi import KalshiStream
+
+        client = self._client(api_key="token")
+        stream = KalshiStream(client, on_tick=None)
+        self.assertTrue(stream.has_credentials())
+        self.assertFalse(stream.disabled)
+
+    def test_an_auth_rejection_disables_the_stream(self):
+        import asyncio
+
+        from kalshi_alerts.kalshi import KalshiStream, _is_auth_error
+
+        class Rejected(Exception):
+            pass
+
+        rejected = Rejected("server rejected WebSocket connection: HTTP 401 - Unauthorized")
+        self.assertTrue(_is_auth_error(rejected))
+        self.assertFalse(_is_auth_error(TimeoutError("timed out during opening handshake")))
+
+        class FailingContext:
+            """Stands in for the websockets connect context manager."""
+
+            async def __aenter__(self):
+                raise rejected
+
+            async def __aexit__(self, *exc_info):
+                return False
+
+        client = self._client(api_key="token")
+        stream = KalshiStream(client, on_tick=None)
+        stream.force_connect = True
+
+        import kalshi_alerts.kalshi as kalshi_mod
+
+        original = kalshi_mod._connect_ws
+        kalshi_mod._connect_ws = lambda *args, **kwargs: FailingContext()
+        try:
+            asyncio.run(stream._run())
+        finally:
+            kalshi_mod._connect_ws = original
+        self.assertTrue(stream.disabled)
+        self.assertIn("REST polling", stream.disabled_reason or "")
+
+
 class LogTeeTests(unittest.TestCase):
     def test_the_tee_resolves_the_stream_at_write_time(self):
         """A rotating handler swaps its stream - the tee must follow it."""

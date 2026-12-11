@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 from pathlib import Path
 
 from .config import (DEFAULT_CONFIG_PATH, DEFAULT_STATE_PATH, SETTING_PATHS,
                      TOGGLE_PATHS, load_config, load_dotenv_file,
                      telegram_chat_id, telegram_token)
+from .kalshi import normalize_proxy
 from .state import RuntimeState
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -83,6 +85,12 @@ def print_check(config, state) -> None:
     print(f"assets        : {', '.join(config.enabled_assets) or '(none)'}")
     print(f"telegram token: {'set' if telegram_token() else 'MISSING'}")
     print(f"telegram chat : {telegram_chat_id() if telegram_chat_id() else 'MISSING'}")
+    proxy = normalize_proxy(config.kalshi("proxy", "") or os.environ.get("KALSHI_PROXY", ""))
+    print(f"kalshi proxy  : {proxy or 'none (direct connection)'}")
+    if os.environ.get("KALSHI_API_KEY_ID") and os.environ.get("KALSHI_PRIVATE_KEY"):
+        print("kalshi ws key : set (websocket handshake will be signed)")
+    else:
+        print("kalshi ws key : MISSING (websocket skipped, REST polling is used)")
     print(f"paused        : {state.paused}")
     for name in config.enabled_assets:
         cfg = config.asset(name)

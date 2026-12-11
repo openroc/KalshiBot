@@ -29,7 +29,10 @@ from .kalshi import (BASE_URL, KalshiClient, KalshiStream, WS_URL,
                      parse_market, parse_target_price)
 
 #: Fields we try, in order, to read the "to beat" price from.
-TARGET_FIELDS = ("target_price", "strike_price", "expiration_value", "strike")
+#: Must mirror the order used by ``kalshi.parse_target_price`` so the probe
+#: reports where the number really came from.
+TARGET_FIELDS = ("target_price", "strike_price", "expiration_value", "strike",
+                 "floor_strike", "cap_strike")
 
 
 def describe_target_source(raw: Dict[str, Any]) -> str:
@@ -37,7 +40,8 @@ def describe_target_source(raw: Dict[str, Any]) -> str:
     for field in TARGET_FIELDS:
         if raw.get(field) not in (None, ""):
             return f"structured field '{field}' = {raw.get(field)!r}"
-    for field in ("rules_primary", "rules_secondary", "title", "subtitle"):
+    for field in ("yes_sub_title", "no_sub_title", "rules_primary",
+                  "rules_secondary", "title", "subtitle"):
         text = raw.get(field)
         if text:
             return f"parsed out of '{field}': {str(text)[:120]!r}"
@@ -95,12 +99,19 @@ async def probe_asset(client: KalshiClient, name: str, series: str,
 
         stream = KalshiStream(client, on_tick)
         stream.set_tickers([snapshot.ticker])
-        stream.start()
+        # The probe always tries the socket, even without credentials, so it
+        # can show the real handshake result instead of skipping the check.
+        stream.start(force=True)
         print(f"  --- websocket {WS_URL} (listening {ws_seconds}s) ---")
         await asyncio.sleep(ws_seconds)
         await stream.stop()
         print(f"  websocket connected: {stream.connected}  last_error: {stream.last_error}")
         print(f"  market_ticker frames received: {len(frames)}")
+        if not stream.connected and not frames:
+            print("  note: the 2026 Kalshi websocket needs signed headers")
+            print("        (KALSHI_API_KEY_ID + KALSHI_PRIVATE_KEY). Without them the")
+            print("        bot runs on the REST polling path, which still carries the")
+            print("        YES/NO quotes - just less often.")
         if frames:
             print("  " + json.dumps(frames[0], indent=2, default=str)[:1500].replace("\n", "\n  "))
     return 0

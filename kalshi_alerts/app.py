@@ -179,6 +179,8 @@ class AlertBot:
     def runtime_info(self) -> Dict[str, Any]:
         """Snapshot of the live state, used by /status."""
         info: Dict[str, Any] = {"assets": {}}
+        info["kalshi_proxy"] = self.kalshi.proxy
+        info["kalshi_ws"] = "disabled" if (self.stream and self.stream.disabled) else "websocket"
         for name, runtime in self.assets.items():
             snap = runtime.snapshot
             info["assets"][name] = {
@@ -473,6 +475,11 @@ class AlertBot:
             f"{snapshot.minutes_left:.1f} min left" if snapshot.minutes_left is not None else "",
         ]
 
+        # Say which Kalshi path is live: the websocket carries the order book,
+        # the REST polling path only carries the quotes.
+        if self.stream is not None and self.stream.disabled:
+            parts.append("(kalshi: REST polling, websocket disabled)")
+
         reasons = self._last_reasons.get(name, {})
         if reasons:
             parts.append("| " + " | ".join(f"{setup}: {text}" for setup, text in reasons.items()))
@@ -614,6 +621,7 @@ class AlertBot:
             ws_url=str(self.config.kalshi("ws_url", WS_URL)),
         )
         self.stream.start()
+        print(f"[kalshi] proxy: {self.kalshi.proxy or 'none (direct connection)'}")
 
         tasks = [
             asyncio.create_task(self.price_loop(runtime))
