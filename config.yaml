@@ -44,6 +44,44 @@ telegram:
   max_alerts_per_minute: 20
 
 # -----------------------------------------------------------------------------
+# Kalshi access (read only - the bot never places an order)
+# -----------------------------------------------------------------------------
+kalshi:
+  # Current Kalshi API hosts.
+  base_url: "https://external-api.kalshi.com/trade-api/v2"
+  ws_url: "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
+  # Optional HTTP/SOCKS proxy for the REST *and* websocket calls. Needed on
+  # networks that cannot reach Kalshi directly (a mainland-China connection
+  # usually cannot). KALSHI_PROXY / HTTPS_PROXY in .env override this.
+  # Example: "http://127.0.0.1:7890" (a Clash/v2ray "mixed" port).
+  proxy: ""
+
+# -----------------------------------------------------------------------------
+# Risk valves - protection against feed glitches and spam
+# -----------------------------------------------------------------------------
+risk:
+  # Max alerts per asset and rolling hour (0 = unlimited).
+  max_alerts_per_hour: 20
+  # Liquidity gate: only alert on a contract that traded at least this many
+  # contracts (0 = no gate).
+  min_contract_volume: 0
+
+# -----------------------------------------------------------------------------
+# Logging
+# -----------------------------------------------------------------------------
+logging:
+  # Mirror the console output into this file ("" = console only). Without
+  # Telegram the alerts only exist here, so this is the file to tail:
+  #   Get-Content logs\bot.log -Wait
+  log_file: "logs/bot.log"
+  # Rotate at 5 MB and keep 3 old files (bot.log.1 ... bot.log.3).
+  log_max_mb: 5
+  log_backups: 3
+  # How often (seconds) one "what am I watching and why did I not alert" line
+  # per asset is written. 0 turns those lines off.
+  watch_summary_s: 60
+
+# -----------------------------------------------------------------------------
 # Assets
 # -----------------------------------------------------------------------------
 assets:
@@ -56,15 +94,22 @@ assets:
     # Pyth feed used by Kalshi to settle these contracts
     # (Metal.XAU/USD on the Pyth network).
     pyth_feed_id: 765d2ba906dbc32ca17cc11f5310a89e9ee1f6420508c63861f2f8ba4ee34bb2
-    # Which price feed to use: pyth_ws | pyth | goldapi | goldprice | yahoo.
-    # "pyth_ws" is the Pyth Hermes websocket (push based, lowest latency) and
-    # is the settlement source - the price Kalshi settles with.
-    # "pyth" is the same feed over REST (1 request/second).
+    # The same feed in the Pyth catalogue: symbol, numeric Lazer id and
+    # exponent. With these three set the bot skips the 3 MB symbols-API
+    # lookup and starts streaming immediately.
+    pyth_symbol: "Metal.XAU/USD"
+    pyth_lazer_id: 346
+    pyth_exponent: -3
+    # Which price feed to use:
+    #   pyth_lazer - Pyth Lazer websocket, pushes every 200 ms (default)
+    #   pyth_ws    - Pyth Hermes websocket, pushes every 1 s
+    #   pyth       - Pyth Hermes over REST, 1 request/second
+    #   goldapi / goldprice / yahoo - other spot feeds
     # Since the Pyth Core upgrade the Hermes endpoints answer 401 without a
     # key, so when PYTH_API_KEY is missing from .env the bot transparently
     # falls back to the keyless "goldapi" source (spot XAU/USD, refreshed
     # every few seconds) so the bot keeps working for free.
-    price_source: pyth_ws
+    price_source: pyth_lazer
     # Only alert while the underlying metal market is open (Pyth's own session
     # schedule is used as the source of truth).
     respect_trading_hours: true
@@ -134,7 +179,10 @@ assets:
     label: "SILVER 15M"
     series_ticker: KXSILVER15M
     pyth_feed_id: f2fb02c32b055c805e7238d628e5e9dadef274376114eb1f012337cabe93871e
-    price_source: pyth_ws
+    pyth_symbol: "Metal.XAG/USD"
+    pyth_lazer_id: 345
+    pyth_exponent: -5
+    price_source: pyth_lazer
     respect_trading_hours: true
 
     params:

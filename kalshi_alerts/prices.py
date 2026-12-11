@@ -71,6 +71,8 @@ class PriceSource:
     OFFSET_WINDOW = 120
     #: refuse to believe a clock offset larger than this (seconds)
     MAX_CLOCK_OFFSET_S = 60.0
+    #: a cached price older than this many seconds is refreshed
+    MAX_CACHE_AGE_S = 5.0
 
     def __init__(self, asset: str, config: Optional[dict] = None):
         self.asset = asset
@@ -501,9 +503,312 @@ class PythWebSocketSource(PriceSource):
                 backoff = min(backoff * 2, 15.0)
 
 
+class PythLazerSource(PriceSource):
+    """Pyth *Lazer* websocket — the canonical low-latency Pyth feed.
+
+    Verified live on 2026-12-11 with a free API key::
+
+        connect   : wss://pyth-lazer-{0,1,2}.dourolabs.app/v1/stream
+                    header: Authorization: Bearer <PYTH_API_KEY>
+        subscribe : {"type": "subscribe", "subscriptionId": 1,
+                     "priceFeedIds": [<numeric lazer id>],
+                     "properties": ["price", "feedUpdateTimestamp"],
+                     "formats": [], "channel": "fixed_rate@200ms",
+                     "ignoreInvalidFeeds": True}
+        update    : {"type": "streamUpdated",
+                     "parsed": {"timestampUs": 1796990073600000,
+                                "priceFeeds": [{"priceFeedId": 346,
+                                                "price": 3737550,
+                                                "feedUpdateTimestamp": 1796990073600000}]}}
+
+    The metals feeds publish every 200 ms here (the Hermes feed publishes once
+    per second), so the price is fresher by 0.8 s per tick.
+
+    The numeric feed id and the exponent come from the public symbols API
+    (``https://pyth.dourolabs.app/v1/symbols``), which also carries the
+    session schedule and the entitlement groups of each feed.
+    """
+
+    name = "pyth_lazer"
+    SYMBOLS_URL = "https://pyth.dourolabs.app/v1/symbols"
+    WS_URLS = (
+        "wss://pyth-lazer-0.dourolabs.app/v1/stream",
+        "wss://pyth-lazer-1.dourolabs.app/v1/stream",
+        "wss://pyth-lazer-2.dourolabs.app/v1/stream",
+    )
+    #: fallback transport when the socket cannot be opened
+    REST_FALLBACK_MIN_INTERVAL_S = 1.0
+
+    def __init__(self, asset: str, config: Optional[dict] = None):
+        super().__init__(asset, config)
+        cfg = config or {}
+        self.feed_id = cfg.get("pyth_feed_id", "")
+        self.symbol = str(cfg.get("pyth_symbol") or cfg.get("symbol") or "").upper()
+        # The numeric Lazer id and the exponent can be configured directly.
+        # That skips the symbols-API lookup (a ~3 MB document) - handy for a
+        # VPS where every second of startup delay matters.
+        configured_lazer = cfg.get("pyth_lazer_id")
+        self.lazer_id = int(configured_lazer) if configured_lazer else None
+        configured_exponent = cfg.get("pyth_exponent")
+        self.exponent = int(configured_exponent) if configured_exponent is not None else None
+        self.last_price: Optional[float] = None
+        self.last_publish_time: Optional[float] = None
+        self.last_confidence: Optional[float] = None
+        self.connected = False
+        self.last_error: Optional[str] = None
+        self.disconnected_since: Optional[float] = None
+        #: resolved metadata: lazer id, exponent, hermes id
+        self.lazer_id: Optional[int] = None
+        self.exponent: Optional[int] = None
+        self.hermes_id: Optional[str] = None
+        self._cache_ts: float = 0.0
+        self._last_rest_ts: float = 0.0
+        self._task: Optional[asyncio.Task] = None
+        self._stop = False
+        self._ws_index = 0
+        self._session: Optional[aiohttp.ClientSession] = None
+        self._rest = PythSource(asset, config)
+
+    # -- metadata ----------------------------------------------------------
+    async def resolve_meta(self, session: aiohttp.ClientSession) -> bool:
+        """Resolve the numeric Lazer id and the exponent from the symbols API.
+
+        The API is public (no key needed). The configured ``pyth_feed_id`` is
+        a Hermes hex id; it is used to find the same feed in the catalogue.
+        """
+        try:
+            async with session.get(self.SYMBOLS_URL, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                if resp.status != 200:
+                    return False
+                entries = await resp.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            return False
+        if not isinstance(entries, list):
+            return False
+
+        wanted_symbol = self.symbol
+        wanted_hex = self.feed_id
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            symbol = str(entry.get("symbol", "")).upper()
+            hermes_id = str(entry.get("hermes_id") or "")
+            if wanted_symbol and symbol == wanted_symbol:
+                pass
+            elif wanted_hex and hermes_id == wanted_hex:
+                pass
+            else:
+                continue
+            self.lazer_id = self.lazer_id if self.lazer_id is not None else entry.get("pyth_lazer_id")
+            try:
+                self.exponent = int(entry.get("exponent"))
+            except (TypeError, ValueError):
+                self.exponent = None
+            self.hermes_id = hermes_id or None
+            self.feed_id = hermes_id or self.feed_id
+            if not self.symbol:
+                self.symbol = symbol
+            return True
+        return False
+
+    # -- public API --------------------------------------------------------
+    async def fetch(self, session: aiohttp.ClientSession) -> Optional[float]:
+        self._ensure_task()
+        now = time.time()
+        if self.last_price is not None and now - self._cache_ts <= self.MAX_CACHE_AGE_S:
+            return self.last_price
+        # No fresh push: fall back to the Hermes REST endpoint, throttled.
+        if now - self._last_rest_ts < self.REST_FALLBACK_MIN_INTERVAL_S:
+            return self.last_price
+        self._last_rest_ts = now
+        price = await self._rest.fetch(session)
+        if price is not None:
+            self.last_price = price
+            self.last_publish_time = self._rest.last_publish_time
+            self.last_confidence = self._rest.last_confidence
+            self._cache_ts = time.time()
+        return price
+
+    async def close(self) -> None:
+        self._stop = True
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except (asyncio.CancelledError, Exception):  # pragma: no cover
+                pass
+            self._task = None
+        self.connected = False
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+            self._session = None
+
+    # -- internals ---------------------------------------------------------
+    def _ensure_task(self) -> None:
+        if self._task is None or self._task.done():
+            self._stop = False
+            if self.disconnected_since is None:
+                self.disconnected_since = time.time()
+            self._task = asyncio.create_task(self._run())
+
+    def _headers(self) -> Dict[str, str]:
+        key = os.environ.get("PYTH_API_KEY", "").strip()
+        return {"Authorization": f"Bearer {key}"} if key else {}
+
+    @staticmethod
+    def _parse_update(frame: str, lazer_id: Optional[int],
+                      exponent: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """Parse one ``streamUpdated`` frame into ``{"price", "publish_time"}``.
+
+        The Lazer stream sends a scaled integer without an exponent, so the
+        exponent from the symbols catalogue is applied (``-3`` for gold,
+        ``-5`` for silver). When the frame carries its own exponent, that one
+        wins.
+        """
+        try:
+            msg = json.loads(frame)
+        except (TypeError, json.JSONDecodeError):
+            return None
+        if not isinstance(msg, dict) or msg.get("type") != "streamUpdated":
+            return None
+        parsed = msg.get("parsed")
+        if not isinstance(parsed, dict):
+            return None
+        timestamp_us = parsed.get("timestampUs")
+        for feed in parsed.get("priceFeeds") or []:
+            if not isinstance(feed, dict):
+                continue
+            if lazer_id is not None and str(feed.get("priceFeedId")) != str(lazer_id):
+                continue
+            raw = feed.get("price")
+            frame_exponent = None
+            if isinstance(raw, dict):
+                value = raw.get("value", raw.get("price"))
+                frame_exponent = raw.get("exponent", raw.get("expo"))
+            else:
+                value = raw
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            if frame_exponent is None:
+                frame_exponent = exponent if exponent is not None else 0
+            publish_us = feed.get("feedUpdateTimestamp") or timestamp_us
+            try:
+                publish_time = float(publish_us) / 1_000_000.0
+            except (TypeError, ValueError):
+                publish_time = None
+            return {
+                "price": number * (10 ** int(frame_exponent)),
+                "publish_time": publish_time,
+            }
+        return None
+
+    def _apply(self, price: float, publish_time: Optional[float]) -> None:
+        self.last_price = price
+        self.last_publish_time = publish_time
+        self._cache_ts = time.time()
+        if publish_time:
+            self.note_publish(publish_time)
+
+    async def _run(self) -> None:
+        """Keep the Lazer subscription alive, with exponential backoff."""
+        backoff = 1.0
+        while not self._stop:
+            try:
+                session = await self._get_session()
+                if self.lazer_id is None or self.exponent is None:
+                    resolved = await self.resolve_meta(session)
+                    if not resolved or self.lazer_id is None or self.exponent is None:
+                        self.last_error = (
+                            "could not resolve the Pyth feed metadata (symbols API) - "
+                            f"feed {self.feed_id[:12] if self.feed_id else '?'} / "
+                            f"symbol {self.symbol or '?'} is not in the catalogue"
+                        )
+                        print(f"[price:{self.asset}] {self.last_error}")
+                        await asyncio.sleep(30)
+                        continue
+                url = self.WS_URLS[self._ws_index % len(self.WS_URLS)]
+                self._ws_index += 1
+                async with _connect_ws(url, self._headers()) as ws:
+                    self.connected = True
+                    self.last_error = None
+                    self.disconnected_since = None
+                    self.reset_clock_offset()
+                    backoff = 1.0
+                    await ws.send(json.dumps(self._subscribe_payload()))
+                    while not self._stop:
+                        frame = await asyncio.wait_for(ws.recv(), timeout=60)
+                        self._handle_frame(frame)
+            except asyncio.CancelledError:  # pragma: no cover
+                self.connected = False
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.connected = False
+                if self.disconnected_since is None:
+                    self.disconnected_since = time.time()
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 15.0)
+
+    def _subscribe_payload(self) -> Dict[str, Any]:
+        return {
+            "type": "subscribe",
+            "subscriptionId": 1,
+            "priceFeedIds": [self.lazer_id],
+            "properties": ["price", "feedUpdateTimestamp"],
+            "formats": [],
+            "channel": "fixed_rate@200ms",
+            "ignoreInvalidFeeds": True,
+        }
+
+    def _handle_frame(self, frame: str) -> None:
+        try:
+            msg = json.loads(frame)
+        except (TypeError, json.JSONDecodeError):
+            return
+        kind = msg.get("type") if isinstance(msg, dict) else None
+        if kind == "error" or (isinstance(msg, dict) and msg.get("error")):
+            detail = str(msg.get("error") or msg.get("detail") or "stream error")
+            self.last_error = detail
+            print(f"[price:{self.asset}] Pyth stream error: {detail}")
+            return
+        if kind == "subscriptionError":
+            # The key is valid but the feed is gated (the metal *index* feeds
+            # need the "pyth-indices" entitlement). Name the reason.
+            detail = str(msg.get("error") or "subscription rejected")
+            self.last_error = detail
+            print(f"[price:{self.asset}] Pyth subscription rejected: {detail}")
+            return
+        if kind == "subscribedWithInvalidFeedIdsIgnored":
+            ignored = msg.get("ignoredInvalidFeedIds") or {}
+            not_entitled = [str(i) for i in (ignored.get("notEntitled") or [])]
+            if self.lazer_id is not None and str(self.lazer_id) in not_entitled:
+                self.last_error = (
+                    f"feed {self.lazer_id} ({self.symbol}) is not entitled for this API key - "
+                    "it needs a Pyth entitlement (see README)"
+                )
+                print(f"[price:{self.asset}] {self.last_error}")
+            return
+        parsed = self._parse_update(frame, self.lazer_id, self.exponent)
+        if parsed is None:
+            return
+        self._apply(parsed["price"], parsed["publish_time"])
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        """A session for the metadata/REST calls (the socket has its own)."""
+        if getattr(self, "_session", None) is None or self._session.closed:
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=20),
+                headers={"User-Agent": "kalshi-metals-alert-bot/1.0 (alert-only)"},
+            )
+        return self._session
+
+
 SOURCE_CLASSES = {
     "pyth": PythSource,
     "pyth_ws": PythWebSocketSource,
+    "pyth_lazer": PythLazerSource,
     "goldapi": GoldApiSource,
     "goldprice": GoldPriceSource,
     "yahoo": YahooSource,
@@ -518,7 +823,7 @@ def build_source(asset: str, config: dict) -> PriceSource:
     is useless. The fallback is logged once at startup.
     """
     source_name = (config or {}).get("price_source", "pyth")
-    needs_key = source_name in ("pyth", "pyth_ws")
+    needs_key = source_name in ("pyth", "pyth_ws", "pyth_lazer")
     if needs_key and not os.environ.get("PYTH_API_KEY", "").strip():
         source_name = "goldapi"
     cls = SOURCE_CLASSES.get(source_name, GoldApiSource)

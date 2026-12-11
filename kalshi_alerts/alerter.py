@@ -14,22 +14,26 @@ class Alerter:
     """Sends alerts, enforces cooldowns and watches take-profit targets."""
 
     def __init__(self, telegram: TelegramClient, log: AlertLog, global_cooldown: float = 60.0,
-                 paper: bool = False):
+                 paper: bool = False, max_alerts_per_hour: int = 0):
         self.telegram = telegram
         self.log = log
         self.global_cooldown = global_cooldown
         #: In paper mode the alert text is printed instead of being sent, and
         #: the CSV log is written to ``logs/paper_alerts.csv``.
         self.paper = paper
+        #: rolling cap of alerts per asset (0 = unlimited)
+        self.max_alerts_per_hour = int(max_alerts_per_hour or 0)
         self._window_fired: Dict[str, float] = {}   # asset:setup:ticker -> ts
         self._last_alert: Dict[str, float] = {}     # asset:setup -> ts
+        self._alert_times: Dict[str, List[float]] = {}  # asset -> timestamps
         self._active: Dict[str, Alert] = {}         # asset:setup:ticker -> alert
         self._tp_done: set = set()
         self._health_state: Dict[str, bool] = {}
 
     # -- cooldowns ----------------------------------------------------------
     def can_fire(self, alert: Alert, now: Optional[float] = None) -> Tuple[bool, str]:
-        """Check both cooldowns: one per window, one per asset+setup."""
+        """Check the cooldowns and the hourly cap: one per window, one per
+        asset+setup, and at most N alerts per asset and hour."""
         now = now if now is not None else time.time()
         window_key = alert.key
         if window_key in self._window_fired:
@@ -38,6 +42,10 @@ class Alerter:
         if last is not None and now - last < self.global_cooldown:
             remaining = int(self.global_cooldown - (now - last))
             return False, f"global cooldown, {remaining}s left"
+        if self.max_alerts_per_hour:
+            recent = [t for t in self._alert_times.get(alert.asset, []) if now - t <= 3600]
+            if len(recent) >= self.max_alerts_per_hour:
+                return False, f"hourly cap reached ({self.max_alerts_per_hour}/h)"
         return True, ""
 
     # -- sending ------------------------------------------------------------
@@ -60,6 +68,7 @@ class Alerter:
             sent = await self.telegram.send(text)
         self._window_fired[alert.key] = now
         self._last_alert[f"{alert.asset}:{alert.setup}"] = now
+        self._alert_times.setdefault(alert.asset, []).append(now)
         self._active[alert.key] = alert
         self.log.add(alert, notes)
         print(f"[alert] {'sent' if sent else 'NOT SENT'}: {alert.key} {alert.direction} @ {alert.ask}c")

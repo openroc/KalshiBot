@@ -123,6 +123,15 @@ class Config:
     def telegram(self, key: str, default: Any = None) -> Any:
         return get_path(self.raw, f"telegram.{key}", default)
 
+    def kalshi(self, key: str, default: Any = None) -> Any:
+        return get_path(self.raw, f"kalshi.{key}", default)
+
+    def risk(self, key: str, default: Any = None) -> Any:
+        return get_path(self.raw, f"risk.{key}", default)
+
+    def logging(self, key: str, default: Any = None) -> Any:
+        return get_path(self.raw, f"logging.{key}", default)
+
     def addons(self, name: str) -> Dict[str, Any]:
         return get_path(self.raw, f"addons.{name}", {}) or {}
 

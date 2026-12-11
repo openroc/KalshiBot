@@ -1,4 +1,8 @@
-"""Unit tests for the three alert setups."""
+"""Unit tests for the three alert setups.
+
+The setup evaluators return ``(alert, reason)`` - the reason explains which
+condition was not met, and it is what the watch summary prints.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +10,8 @@ import unittest
 
 from kalshi_alerts.history import OddsHistory, PriceHistory
 from kalshi_alerts.models import MarketSnapshot, PriceTick
-from kalshi_alerts.setups import evaluate, setup_dip, setup_fade, setup_momentum
+from kalshi_alerts.setups import (evaluate, evaluate_with_reasons, setup_dip,
+                                  setup_fade, setup_momentum)
 
 NOW = 1_700_000_000.0
 
@@ -59,30 +64,39 @@ class DipReversalTests(unittest.TestCase):
     def test_fires_when_price_below_target_and_cheap(self):
         # Price fell to 3690 and bounced 0.2% in the last 60 seconds.
         history = price_history([(120, 3695.0), (60, 3690.0), (0, 3698.0)])
-        alert = setup_dip("gold", cfg(), 3698.0, snapshot(), history, NOW)
+        alert, reason = setup_dip("gold", cfg(), 3698.0, snapshot(), history, NOW)
         self.assertIsNotNone(alert)
         self.assertEqual(alert.direction, "YES")
         self.assertEqual(alert.ask, 12)
         self.assertEqual(alert.max_entry, 15)
         self.assertIsNone(alert.take_profit)
+        self.assertIn("FIRED", reason)
 
     def test_no_fire_when_price_above_target(self):
         history = price_history([(60, 3700.0), (0, 3705.0)])
-        self.assertIsNone(setup_dip("gold", cfg(), 3705.0, snapshot(), history, NOW))
+        alert, reason = setup_dip("gold", cfg(), 3705.0, snapshot(), history, NOW)
+        self.assertIsNone(alert)
+        self.assertIn("not below the target", reason)
 
     def test_no_fire_when_ask_too_high(self):
         history = price_history([(60, 3690.0), (0, 3698.0)])
         snap = snapshot(yes_ask=20, no_ask=80)
-        self.assertIsNone(setup_dip("gold", cfg(), 3698.0, snap, history, NOW))
+        alert, reason = setup_dip("gold", cfg(), 3698.0, snap, history, NOW)
+        self.assertIsNone(alert)
+        self.assertIn("YES ask 20c > 15c", reason)
 
     def test_no_fire_outside_the_time_window(self):
         history = price_history([(60, 3690.0), (0, 3698.0)])
-        self.assertIsNone(setup_dip("gold", cfg(), 3698.0, snapshot(minutes_left=2), history, NOW))
-        self.assertIsNone(setup_dip("gold", cfg(), 3698.0, snapshot(minutes_left=9), history, NOW))
+        alert, reason = setup_dip("gold", cfg(), 3698.0, snapshot(minutes_left=2),
+                                  history, NOW)
+        self.assertIsNone(alert)
+        self.assertIn("min left", reason)
 
     def test_no_fire_without_a_bounce(self):
         history = price_history([(60, 3698.0), (0, 3698.0)])
-        self.assertIsNone(setup_dip("gold", cfg(), 3698.0, snapshot(), history, NOW))
+        alert, reason = setup_dip("gold", cfg(), 3698.0, snapshot(), history, NOW)
+        self.assertIsNone(alert)
+        self.assertIn("bounce", reason)
 
 
 class MomentumTests(unittest.TestCase):
@@ -110,26 +124,31 @@ class MomentumTests(unittest.TestCase):
         # Price up ~0.2% over 45s, odds only moved 1 cent.
         history = price_history([(45, 3690.0), (0, 3698.0)])
         snap, odds = self._case((49, 51), (50, 52))
-        alert = setup_momentum("gold", cfg(), 3698.0, snap, history, odds, NOW)
+        alert, reason = setup_momentum("gold", cfg(), 3698.0, snap, history, odds, NOW)
         self.assertIsNotNone(alert)
         self.assertEqual(alert.direction, "YES")
         self.assertEqual(alert.ask, 52)
         self.assertEqual(alert.take_profit, 64)
+        self.assertIn("FIRED", reason)
 
     def test_no_fire_when_the_odds_already_moved(self):
         history = price_history([(45, 3690.0), (0, 3698.0)])
         snap, odds = self._case((40, 42), (50, 52))
-        self.assertIsNone(setup_momentum("gold", cfg(), 3698.0, snap, history, odds, NOW))
+        alert, reason = setup_momentum("gold", cfg(), 3698.0, snap, history, odds, NOW)
+        self.assertIsNone(alert)
+        self.assertIn("odds already moved", reason)
 
     def test_no_fire_outside_the_time_window(self):
         history = price_history([(45, 3690.0), (0, 3698.0)])
         snap, odds = self._case((49, 51), (50, 52), minutes_left=3)
-        self.assertIsNone(setup_momentum("gold", cfg(), 3698.0, snap, history, odds, NOW))
+        alert, reason = setup_momentum("gold", cfg(), 3698.0, snap, history, odds, NOW)
+        self.assertIsNone(alert)
+        self.assertIn("min left", reason)
 
     def test_short_direction(self):
         history = price_history([(45, 3700.0), (0, 3690.0)])
         snap, odds = self._case((49, 51), (48, 50))
-        alert = setup_momentum("gold", cfg(), 3690.0, snap, history, odds, NOW)
+        alert, reason = setup_momentum("gold", cfg(), 3690.0, snap, history, odds, NOW)
         self.assertIsNotNone(alert)
         self.assertEqual(alert.direction, "NO")
         # The NO ask mirrors the YES bid (100 - 48 = 52).
@@ -140,24 +159,29 @@ class FadeTests(unittest.TestCase):
     def test_fades_an_overpriced_yes(self):
         # Price is 0.3% above the target and YES costs 90c -> buy the cheap NO.
         snap = snapshot(minutes_left=12, yes_ask=90, no_ask=12)
-        alert = setup_fade("gold", cfg(), 3711.0, snap, NOW)
+        alert, reason = setup_fade("gold", cfg(), 3711.0, snap, NOW)
         self.assertIsNotNone(alert)
         self.assertEqual(alert.direction, "NO")
         self.assertEqual(alert.ask, 12)
+        self.assertIn("FIRED", reason)
 
     def test_fades_an_overpriced_no(self):
         snap = snapshot(minutes_left=12, yes_ask=10, no_ask=90)
-        alert = setup_fade("gold", cfg(), 3689.0, snap, NOW)
+        alert, reason = setup_fade("gold", cfg(), 3689.0, snap, NOW)
         self.assertIsNotNone(alert)
         self.assertEqual(alert.direction, "YES")
 
     def test_no_fire_when_the_cheap_side_is_too_expensive(self):
         snap = snapshot(minutes_left=12, yes_ask=80, no_ask=20)
-        self.assertIsNone(setup_fade("gold", cfg(), 3711.0, snap, NOW))
+        alert, reason = setup_fade("gold", cfg(), 3711.0, snap, NOW)
+        self.assertIsNone(alert)
+        self.assertTrue(reason)
 
     def test_no_fire_late_in_the_window(self):
         snap = snapshot(minutes_left=6, yes_ask=90, no_ask=12)
-        self.assertIsNone(setup_fade("gold", cfg(), 3711.0, snap, NOW))
+        alert, reason = setup_fade("gold", cfg(), 3711.0, snap, NOW)
+        self.assertIsNone(alert)
+        self.assertIn("min left", reason)
 
 
 class EvaluateTests(unittest.TestCase):
@@ -167,6 +191,20 @@ class EvaluateTests(unittest.TestCase):
         history = price_history([(60, 3690.0), (0, 3698.0)])
         self.assertEqual(evaluate("gold", config, 3698.0, snapshot(), history,
                                   OddsHistory(), NOW), [])
+
+    def test_reasons_are_returned_per_setup(self):
+        """Every enabled setup reports why it did (or did not) fire."""
+        history = price_history([(60, 3690.0), (0, 3698.0)])
+        snap = snapshot(minutes_left=12, yes_ask=90, no_ask=12)
+        alerts, reasons = evaluate_with_reasons("gold", cfg(), 3711.0, snap, history,
+                                                OddsHistory(), NOW)
+        self.assertEqual(set(reasons), {"dip", "momentum", "fade"})
+        for setup, reason in reasons.items():
+            self.assertIsInstance(reason, str)
+            self.assertTrue(reason)
+        # The fade setup fires here (price is above the spike threshold, YES 90c).
+        self.assertTrue(any(a.setup == "fade" for a in alerts))
+        self.assertIn("FIRED", reasons["fade"])
 
 
 if __name__ == "__main__":

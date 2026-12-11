@@ -13,8 +13,11 @@ of the condition becoming true.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+import sys
 import time
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -26,16 +29,52 @@ from .config import Config, load_config, telegram_chat_id, telegram_token
 from .csvlog import AlertLog
 from .filters import DxyCache, FilterEngine
 from .history import OddsHistory, PriceHistory
-from .kalshi import KalshiClient, KalshiStream, parse_market
+from .kalshi import BASE_URL, WS_URL, KalshiClient, KalshiStream, parse_market
 from .models import MarketSnapshot
 from .prices import build_source, poll_price
 from .recorder import Recorder
 from .schedule import ScheduleCache
-from .setups import evaluate
+from .setups import evaluate_with_reasons
 from .state import RuntimeState
 from .telegram import TelegramClient, format_rollover
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+class _Tee:
+    """Write to the console and to the log file at the same time.
+
+    The bot reports everything with ``print``; without the tee the rotating
+    log file would stay empty.
+    """
+
+    def __init__(self, original, handle):
+        self.original = original
+        self.handle = handle
+
+    def write(self, text: str) -> int:
+        try:
+            self.original.write(text)
+        except Exception:  # pragma: no cover
+            pass
+        try:
+            self.handle.write(text)
+            # The file stream is block-buffered: flush it, otherwise the log
+            # stays empty until the buffer fills up.
+            self.handle.flush()
+        except Exception:  # pragma: no cover
+            pass
+        return len(text)
+
+    def flush(self) -> None:
+        for stream in (self.original, self.handle):
+            try:
+                stream.flush()
+            except Exception:  # pragma: no cover
+                pass
+
+    def isatty(self) -> bool:
+        return bool(getattr(self.original, "isatty", lambda: False)())
 
 
 class AssetRuntime:
@@ -71,7 +110,11 @@ class AlertBot:
         self.dxy_cache = DxyCache()
         self.recorder = Recorder(record) if record else None
 
-        self.kalshi = KalshiClient(api_key=os.environ.get("KALSHI_API_KEY", ""))
+        self.kalshi = KalshiClient(
+            api_key=os.environ.get("KALSHI_API_KEY", ""),
+            base_url=str(self.config.kalshi("base_url", BASE_URL)),
+            proxy=self.config.kalshi("proxy", "") or None,
+        )
         self.telegram = TelegramClient(
             token=telegram_token() or "",
             chat_id=telegram_chat_id(),
@@ -83,8 +126,14 @@ class AlertBot:
             self.log,
             global_cooldown=float(config.bot("global_cooldown_seconds", 60)),
             paper=paper,
+            max_alerts_per_hour=int(config.risk("max_alerts_per_hour", 0) or 0),
         )
-        self.commands = CommandHandler(config, state, runtime=self.runtime_info)
+        self.commands = CommandHandler(
+            config,
+            state,
+            runtime=self.runtime_info,
+            journal=self.log.recent,
+        )
 
         self.assets: Dict[str, AssetRuntime] = {}
         for name in config.enabled_assets:
@@ -107,6 +156,8 @@ class AlertBot:
         self._running = False
         self._session: Optional[aiohttp.ClientSession] = None
         self._closed_windows: set = set()
+        #: last "why did it not fire" reason per setup, for the watch summary
+        self._last_reasons: Dict[str, Dict[str, str]] = {}
 
     # -- helpers ------------------------------------------------------------
     async def session(self) -> aiohttp.ClientSession:
@@ -335,9 +386,14 @@ class AlertBot:
                 continue  # published price is too old, do not act on it
 
             cfg = self.config.asset(name)
-            alerts = evaluate(
+            # Liquidity gate: do not alert on a contract nobody trades.
+            min_volume = int(self.config.risk("min_contract_volume", 0) or 0)
+            if min_volume and snapshot.volume < min_volume:
+                continue
+            alerts, reasons = evaluate_with_reasons(
                 name, cfg, price, snapshot, self.price_history, self.odds_history, now
             )
+            self._last_reasons[name] = reasons
             for alert in alerts:
                 allowed, notes = await self._run_filters(name, alert, now)
                 if not allowed:
@@ -346,6 +402,52 @@ class AlertBot:
                 await self.alerter.fire(alert, notes, now)
 
             await self.alerter.check_take_profits(name, snapshot)
+
+    # -- watch summary ------------------------------------------------------
+    async def watch_summary_loop(self) -> None:
+        """Log one line per asset: what we watch and why nothing fired.
+
+        A quiet bot is ambiguous: maybe the setup did not trigger, maybe the
+        feed is dead, maybe no contract was found. This line answers that.
+        The reasons come from the setup evaluators themselves, so they can
+        never drift away from the thresholds that actually run.
+        """
+        interval = float(self.config.logging("watch_summary_s", 60))
+        while self._running:
+            await asyncio.sleep(max(5.0, interval))
+            if interval <= 0:
+                continue
+            for name, runtime in self.assets.items():
+                print(self.watch_summary(name, runtime))
+
+    def watch_summary(self, name: str, runtime: AssetRuntime) -> str:
+        """One human-readable line describing the current state of one asset."""
+        snapshot = runtime.snapshot
+        price = runtime.last_price
+        prefix = f"[{name}]"
+
+        if not runtime.market_open:
+            return f"{prefix} outside trading hours"
+        if snapshot is None:
+            return f"{prefix} no contract discovered yet"
+        if price is None:
+            return f"{prefix} price feed stale (no price yet)"
+
+        target = snapshot.target_price
+        parts = [
+            f"{prefix} watching {snapshot.ticker}",
+            f"price {price:.3f}",
+            f"(target {target:.3f})" if target is not None else "(target unknown)",
+            f"YES {snapshot.yes_ask}c / NO {snapshot.no_ask}c"
+            if snapshot.yes_ask is not None and snapshot.no_ask is not None
+            else f"YES {snapshot.yes_ask}c",
+            f"{snapshot.minutes_left:.1f} min left" if snapshot.minutes_left is not None else "",
+        ]
+
+        reasons = self._last_reasons.get(name, {})
+        if reasons:
+            parts.append("| " + " | ".join(f"{setup}: {text}" for setup, text in reasons.items()))
+        return " ".join(part for part in parts if part)
 
     async def _run_filters(self, name: str, alert, now):
         """Run the filter engine of one asset for one alert."""
@@ -445,12 +547,43 @@ class AlertBot:
                     await self.telegram.send(reply, chat)
 
     # -- main ---------------------------------------------------------------
+    def setup_logging(self) -> None:
+        """Mirror the console output into a rotating log file.
+
+        Without Telegram the alerts only exist in the log, so this file is
+        what you tail: ``Get-Content logs\\bot.log -Wait``.
+        """
+        target = self.config.logging("log_file", "")
+        if not target:
+            return
+        path = Path(target)
+        if not path.is_absolute():
+            path = ROOT / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        max_mb = float(self.config.logging("log_max_mb", 5) or 5)
+        backups = int(self.config.logging("log_backups", 3) or 3)
+        handler = RotatingFileHandler(
+            path, maxBytes=int(max_mb * 1024 * 1024), backupCount=backups, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        logging.getLogger().addHandler(handler)
+        logging.getLogger().setLevel(logging.INFO)
+        # The bot reports with print(), so tee stdout into the same file.
+        if not isinstance(sys.stdout, _Tee):
+            sys.stdout = _Tee(sys.stdout, handler.stream)
+        print(f"[log] writing to {path} (rotates at {max_mb} MB, keeps {backups} files)")
+
     async def run(self) -> None:
         self._running = True
+        self.setup_logging()
         await self.refresh_schedules()
         session = await self.session()
 
-        self.stream = KalshiStream(self.kalshi, self.on_market_tick)
+        self.stream = KalshiStream(
+            self.kalshi,
+            self.on_market_tick,
+            ws_url=str(self.config.kalshi("ws_url", WS_URL)),
+        )
         self.stream.start()
 
         tasks = [
@@ -465,6 +598,7 @@ class AlertBot:
         tasks.append(asyncio.create_task(self.health_loop()))
         tasks.append(asyncio.create_task(self.command_loop()))
         tasks.append(asyncio.create_task(self.schedule_refresh_loop()))
+        tasks.append(asyncio.create_task(self.watch_summary_loop()))
 
         print("[bot] running - press Ctrl+C to stop")
         try:

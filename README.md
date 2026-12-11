@@ -81,8 +81,10 @@ python -m unittest discover -s tests
 ```ini
 TELEGRAM_BOT_TOKEN=123456:ABC...   # from @BotFather
 TELEGRAM_CHAT_ID=987654321          # from @userinfobot — only this id may control the bot
-KALSHI_API_KEY=                     # optional, read-only market data does not need one
 PYTH_API_KEY=                       # optional, see "Price sources"
+KALSHI_API_KEY_ID=                  # optional, for the signed websocket handshake
+KALSHI_PRIVATE_KEY=                 # optional, one PEM line (keep the \n escapes)
+KALSHI_PROXY=http://127.0.0.1:7890  # optional, only if Kalshi is blocked for you
 ```
 
 **Getting the Telegram chat id:** message `@userinfobot` from your own
@@ -97,9 +99,10 @@ exactly that id — every other chat is ignored and logged.
 
 | `price_source` | What it is | Key needed | Notes |
 |---|---|---|---|
-| `pyth_ws` | Pyth Hermes **WebSocket** — the settlement source, push based | `PYTH_API_KEY` | **Default.** Lowest latency: the feed pushes every price instead of us polling. Verified working 2026-12-11; falls back to REST if the socket drops. |
+| `pyth_lazer` | Pyth **Lazer** websocket (`wss://pyth-lazer-{0,1,2}.dourolabs.app/v1/stream`) — the settlement source | `PYTH_API_KEY` | **Default.** The feed pushes every **200 ms** (the Hermes feed only publishes once per second). Verified working 2026-12-11; falls back to REST if the socket drops. |
+| `pyth_ws` | Pyth Hermes **WebSocket** — the settlement source, push based | `PYTH_API_KEY` | Pushes every second. Verified working 2026-12-11. |
 | `pyth` | Pyth Network (Hermes) over REST — the settlement source | `PYTH_API_KEY` | `GET /v2/updates/price/latest?ids[]=<feed id>` + `Authorization: Bearer <key>` → `200` (verified 2026-12-11). One request per second. |
-| `goldapi` | `api.gold-api.com` spot XAU/XAG | none | **Free and keyless.** Used automatically when `price_source` is `pyth`/`pyth_ws` but `PYTH_API_KEY` is empty. |
+| `goldapi` | `api.gold-api.com` spot XAU/XAG | none | **Free and keyless.** Used automatically when `price_source` is a Pyth source but `PYTH_API_KEY` is empty. |
 | `goldprice` | `goldprice.dev` | `GOLDPRICE_API_KEY` | Free tier is 15 min delayed; Basic $19/mo live; Plus $39/mo adds a WebSocket stream. |
 | `yahoo` | Yahoo Finance chart API | none | Delayed futures quotes, useful as a cross-check. |
 
@@ -122,27 +125,35 @@ The response is `{"binary": {...}, "parsed": [{id, price: {price, expo, conf,
 publish_time}, metadata, ema_price}]}`. The real price is
 `int(price) * 10 ** expo` (gold `expo = -3`, silver `expo = -5`).
 
-**The websocket (used by `price_source: pyth_ws`) — verified protocol:**
+**The websockets — verified protocols:**
 
-| Step | Message |
-|---|---|
-| Connect | `wss://hermes.pyth.network/ws`, header `Authorization: Bearer <key>` |
-| Subscribe | `{"type": "subscribe", "ids": ["<feed id>"], "id": 1}` |
-| Reply | `{"type": "response", "status": "success"}` |
-| Update | `{"type": "price_update", "price_feed": {"id": ..., "price": {"price", "expo", "conf", "publish_time"}, "ema_price": {...}}}` |
+| Source | Connect | Subscribe | Update |
+|---|---|---|---|
+| `pyth_lazer` (default) | `wss://pyth-lazer-{0,1,2}.dourolabs.app/v1/stream`, header `Authorization: Bearer <key>` | `{"type":"subscribe","subscriptionId":1,"priceFeedIds":[346],"properties":["price","feedUpdateTimestamp"],"formats":[],"channel":"fixed_rate@200ms","ignoreInvalidFeeds":true}` | `{"type":"streamUpdated","parsed":{"timestampUs":...,"priceFeeds":[{"priceFeedId":346,"price":"3736780","feedUpdateTimestamp":...}]}}` |
+| `pyth_ws` | `wss://hermes.pyth.network/ws`, header `Authorization: Bearer <key>` | `{"type":"subscribe","ids":["<feed id>"],"id":1}` | `{"type":"price_update","price_feed":{"id":...,"price":{"price","expo","conf","publish_time"},"ema_price":{...}}}` |
 
-Note the update carries the **spot** price; `ema_price` is the smoothed
-average — the bot uses `price`, because that is what settles the contract.
+Notes:
 
-**Clock skew, measured.** The metals feeds publish **once per second**, but
-the `publish_time` they carry is stamped with the publisher's clock. On the
-test machine the local clock ran **3.9–4.0 s ahead** of the publisher (constant
-to within 50 ms over 20 s), so a naive "now − publish_time" made a perfectly
-fresh price look 4 s stale. The bot now estimates that offset from the
-smallest `(now − publish_time)` it ever observes and subtracts it: the
-corrected age of a live price measures **0.2–0.6 s**. Keep the VPS clock NTP
-synced anyway (`timedatectl`); the compensation is a safety net, not a
-replacement for a correct clock.
+* The Lazer stream sends a **scaled integer without an exponent** — the
+  exponent comes from the catalogue (`pyth_exponent` in `config.yaml`, or the
+  public symbols API `https://pyth.dourolabs.app/v1/symbols`). Gold uses
+  `pyth_lazer_id 346` / exponent `-3`, silver `345` / `-5`.
+* The Hermes update carries the **spot** price; `ema_price` is the smoothed
+  average — the bot uses `price`, because that is what settles the contract.
+* The **metal *index* feeds** (`Metal.Index.GOLD/USD`, id 3153) are gated
+  behind the `pyth-indices` entitlement and a plain key is refused with
+  "Not entitled". The spot feeds (`Metal.XAU/USD` / `Metal.XAG/USD`) work with
+  an ordinary key — that is what this bot uses.
+
+**Clock skew, measured.** The metals feeds publish **once per second** (the
+Lazer channel repeats the last price every 200 ms), but the `publish_time`
+they carry is stamped with the publisher's clock. On the test machine the local
+clock ran **3.9–4.0 s ahead** of the publisher (constant to within 50 ms over
+20 s), so a naive "now − publish_time" made a perfectly fresh price look 4 s
+stale. The bot now estimates that offset from the smallest `(now − publish_time)`
+it ever observes and subtracts it: the corrected age of a live price measures
+**0.2–0.6 s**. Keep the VPS clock NTP synced anyway (`timedatectl`); the
+compensation is a safety net, not a replacement for a correct clock.
 
 **Staleness detection.** The bot keeps `publish_time` on every tick and the
 health check uses the skew-corrected age: if the exchange publish time stops
@@ -158,6 +169,52 @@ phantom setup.
 down the bot falls back to the REST endpoint, throttled to one request per
 second per asset; the health check reports `price websocket disconnected` and
 the REST price keeps the bot running at REST latency instead of breaking it.
+
+---
+
+## 3b. Kalshi access (read only)
+
+| Item | Value |
+|---|---|
+| REST base | `https://external-api.kalshi.com/trade-api/v2` |
+| WebSocket | `wss://external-api-ws.kalshi.com/trade-api/ws/v2` |
+| Channels | `ticker`, `market_ticker`, `orderbook_delta` |
+| Config | `kalshi.base_url`, `kalshi.ws_url`, `kalshi.proxy` in `config.yaml` |
+
+**The 2026 payload shape** (both shapes are accepted):
+
+| Field | Old payload | 2026 payload |
+|---|---|---|
+| Timestamps | epoch seconds | ISO-8601 (`"2026-12-11T19:45:00Z"`) |
+| Prices | integer cents (`74`) | dollar strings (`"0.7400"` in `yes_bid_dollars`, …) |
+| Target price | `target_price` | `floor_strike` / `cap_strike` (+ the subtitle "Target Price: $3,725.50") |
+| Volume | `volume` | `volume_fp` (float string) |
+| `series_ticker` | present | **gone** from the market object — the bot injects it from the series it asked for |
+
+A quote of `0.0000` means "no market here", not "free" — it is treated as a
+missing quote, so a dead market cannot look like a 0 ¢ ask.
+
+**Order books are published as BIDS on both sides**, so `yes_ask = 100 − best
+no bid` and `no_ask = 100 − best yes bid`. The bot keeps a local book per
+ticker and folds the deltas into the snapshot.
+
+**The websocket handshake needs signed headers** even for the public channels:
+`KALSHI-ACCESS-KEY` / `KALSHI-ACCESS-SIGNATURE` / `KALSHI-ACCESS-TIMESTAMP`,
+where the signature covers `"{timestamp_ms}GET/trade-api/ws/v2"`. Put
+`KALSHI_API_KEY_ID` and `KALSHI_PRIVATE_KEY` (one PEM line, keep the `\n`
+escapes) in `.env`. REST market data is public and works without a key — only
+the websocket needs one.
+
+**If Kalshi is unreachable from your machine** (a mainland-China connection
+usually is): put a proxy in `.env` or `config.yaml` —
+
+```ini
+KALSHI_PROXY=http://127.0.0.1:7890
+```
+
+The proxy is used for the REST calls **and** the websocket. Use an `http://`
+proxy (Clash/v2ray "mixed" port); `socks5://` needs `pip install python-socks`
+for the websocket. Otherwise run the bot on a VPS outside the mainland.
 
 ---
 
@@ -230,6 +287,7 @@ startup, so **changes survive a restart**.
 | `/set <asset> <setting> <value>` | e.g. `/set gold max_entry 12` |
 | `/pause` | Stop all alerts (persisted) |
 | `/resume` | Start alerts again |
+| `/alerts` | The last alerts from the CSV journal (`/alerts 20` for more) |
 | `/settings` | List every setting you can change |
 | `/help` | Short help |
 
@@ -251,6 +309,10 @@ The same thing from the shell: `python -m kalshi_alerts --set gold max_entry 12`
 * **Cooldown** — one alert per setup per contract window (hard rule) plus a
   global cooldown per asset+setup across windows (`global_cooldown_seconds`,
   default 60 s).
+* **Risk valves** — `risk.max_alerts_per_hour` (default 20) caps the alerts per
+  asset and rolling hour, and `risk.min_contract_volume` only fires on a
+  contract that actually traded (0 = no gate). Both protect against a feed
+  glitch turning into a spam wave.
 * **Health checks** — every 10 s the bot checks feed age. If a price feed
   goes stale (`health.stale_after_seconds`, default 45 s) or the Kalshi side
   stops answering, you get a Telegram message; you get another when it
@@ -263,9 +325,38 @@ The same thing from the shell: `python -m kalshi_alerts --set gold max_entry 12`
   every new 15-minute contract, re-subscribing the websocket stream each time.
 * **Rate limiting** — Telegram sends are capped at 20/minute.
 
+### "Why did it not alert?"
+
+A quiet bot is ambiguous: maybe the setup did not trigger, maybe the feed is
+dead, maybe the contract was never found. Every minute the bot logs one line
+per asset that answers exactly that:
+
+```text
+[gold] watching KXGOLD15M-26DEC110645-45 | price 3734.118 (target 3729.700) | YES 91c / NO 9c | 8.0 min left | dip: YES ask 91c > 15c | momentum: underlying moved +0.050% (< 0.15%) | fade: 8.0 min left (need 10.0+)
+```
+
+Reading it from the left: the contract being watched, the underlying price
+versus the contract's target, both order-book asks, the time left in the
+window, and then — per setup — the exact condition that was **not** met. The
+reasons are written by the setup evaluators themselves, so they can never
+drift away from the thresholds that actually run.
+
+The same line covers the "nothing to do at all" cases: `no contract
+discovered yet`, `price feed stale (120s old)`, `outside trading hours`.
+
+The interval is `logging.watch_summary_s` (default 60 s, `0` turns it off).
+
 ---
 
 ## 8. Logging, paper mode, replay
+
+**Rotating log file** — `logs/bot.log` gets everything the console shows
+(rotates at `logging.log_max_mb`, keeps `logging.log_backups` old files). With
+no Telegram token the alerts only exist there, so this is the file to tail:
+
+```powershell
+Get-Content logs\bot.log -Wait -Tail 20
+```
 
 **CSV log** — `logs/alerts.csv`, one row per alert:
 
@@ -468,19 +559,25 @@ real money:
   in the exact format `schedule.py` parses.
 * `https://api.gold-api.com/price/XAU` and `/price/XAG` return live spot
   prices with no credentials — this is the bot's default free feed.
+* **Pyth Lazer websocket** with a real API key: the metals feeds stream at
+  **200 ms** (verified: gold 3737.55, silver 44.411, corrected price age
+  0.1–1.1 s), the numeric feed ids and exponents come from the public symbols
+  catalogue (gold 346 / -3, silver 345 / -5).
 * The schedule parser is unit-tested against the verbatim schedule string
   from both metal feeds (weekends, the daily 17:00–18:00 ET break, early
   closes and holidays).
-* All 42 unit tests pass, including the read-only guarantee.
+* All unit tests pass, including the read-only guarantee and the 2026
+  payload parsing.
 
 **Needs your one-time check on the VPS:**
 
 * **The Kalshi API was unreachable from the development machine** (all
-  Kalshi hosts time out here), so the exact JSON field names of the
-  15-minute market object were never confirmed against the live API. The
-  parser tries `target_price`, then `strike_price`, `expiration_value`,
-  `strike`, and finally parses `"Target Price: $X"` / `"to beat $X"` out of
-  the rules text. Run this once on the VPS:
+  Kalshi hosts time out here), so the *live* JSON of a 15-minute market was
+  never confirmed against the real API. The parser now follows the **2026
+  payload** (`floor_strike` / `cap_strike`, `*_dollars` price strings,
+  ISO-8601 timestamps, `volume_fp`, and a `series_ticker` injected from the
+  series we asked for) and also accepts the old shape. Run this once on the
+  VPS:
 
   ```bash
   cd /opt/kalshi-alerts
@@ -491,14 +588,15 @@ real money:
   came from. If the target price is `NOT FOUND`, paste the raw object into
   `parse_target_price()` in `kalshi_alerts/kalshi.py` — it is a two-line
   change — and re-run the probe.
+* **If Kalshi is blocked from your machine**, set `KALSHI_PROXY` (see
+  "Kalshi access") or run the bot on a VPS outside the mainland.
 * **Pyth live prices need an API key** (`401` without one). **Resolved 2026-12-11:**
   with a Hermes key in `.env` whose grants include `Metal.XAU/USD` and
-  `Metal.XAG/USD`, the `pyth_ws` source streams live prices for both metals
-  over the websocket (verified: corrected price age 0.2–0.6 s, feed publishes
-  1×/second), with REST as the automatic fallback if the socket drops.
-  Without `PYTH_API_KEY` the bot transparently uses the keyless gold-api feed
-  instead, which is spot XAU/USD from a free provider, not Pyth itself, so it
-  can differ from the settlement price by a few cents.
+  `Metal.XAG/USD`, the `pyth_lazer` source streams live prices for both metals
+  over the websocket (200 ms channel), with REST as the automatic fallback if
+  the socket drops. Without `PYTH_API_KEY` the bot transparently uses the
+  keyless gold-api feed instead, which is spot XAU/USD from a free provider,
+  not Pyth itself, so it can differ from the settlement price by a few cents.
 * **Yahoo's DXY endpoint returns 403 from some regions/IPs.** It should work
   from a US VPS. If it does not, the DXY filter fails open and reports
   `DXY: unavailable (skipped)` in the alert notes instead of blocking it.
@@ -556,9 +654,11 @@ may want to disable the correlation filter (it compares each asset with the
 
 ## 16. Sources
 
-* Kalshi REST: `https://api.electrum.kalshi.com/trade-api/v2/markets?series_ticker=KXSILVER15M&status=open`
-* Kalshi websocket: `wss://api.electrum.kalshi.com/trade-api/ws/v2` (channel `market_ticker`)
+* Kalshi REST: `https://external-api.kalshi.com/trade-api/v2/markets?series_ticker=KXSILVER15M&status=open`
+* Kalshi websocket: `wss://external-api-ws.kalshi.com/trade-api/ws/v2` (channels `ticker`, `market_ticker`, `orderbook_delta`)
 * Kalshi 15-minute market example: <https://kalshi.com/markets/kxsilver15m/silver-15minute/kxsilver15m-26nov091115>
+* Pyth Lazer websocket: `wss://pyth-lazer-{0,1,2}.dourolabs.app/v1/stream`
+* Pyth symbols catalogue: `https://pyth.dourolabs.app/v1/symbols`
 * Pyth Hermes metadata: `https://hermes.pyth.network/v2/price_feeds/<feed id>`
 * Gold feed id (`Metal.XAU/USD`): `765d2ba906dbc32ca17cc11f5310a89e9ee1f6420508c63861f2f8ba4ee34bb2`
 * Silver feed id (`Metal.XAG/USD`): `f2fb02c32b055c805e7238d628e5e9dadef274376114eb1f012337cabe93871e`

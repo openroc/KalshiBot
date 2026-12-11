@@ -126,3 +126,9 @@ class AlertLog:
 
     def read_all(self) -> List[Dict[str, Any]]:
         return list(self.rows)
+
+    def recent(self, count: int = 10) -> List[Dict[str, Any]]:
+        """The ``count`` most recent rows, newest last."""
+        if count <= 0:
+            return []
+        return list(self.rows[-count:])

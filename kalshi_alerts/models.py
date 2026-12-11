@@ -48,6 +48,7 @@ class MarketSnapshot:
     last_price: Optional[int] = None          # cents
     open_time: Optional[float] = None         # unix seconds
     close_time: Optional[float] = None        # unix seconds
+    volume: int = 0                           # contracts traded (liquidity gate)
     status: str = ""
     ts: float = 0.0
     raw: Dict[str, Any] = field(default_factory=dict)
@@ -88,6 +89,7 @@ class MarketSnapshot:
             "last_price": self.last_price,
             "open_time": self.open_time,
             "close_time": self.close_time,
+            "volume": self.volume,
             "status": self.status,
             "ts": self.ts,
         }
@@ -106,6 +108,7 @@ class MarketSnapshot:
             last_price=data.get("last_price"),
             open_time=data.get("open_time"),
             close_time=data.get("close_time"),
+            volume=int(data.get("volume", 0) or 0),
             status=data.get("status", ""),
             ts=float(data.get("ts", 0.0)),
         )

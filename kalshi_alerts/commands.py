@@ -20,6 +20,7 @@ Controls (chat id restricted):
 /set <asset> <setting> <value> - e.g. /set gold max_entry 12
 /pause - stop all alerts
 /resume - start alerts again
+/alerts - the last alerts from the CSV journal
 /settings - list the settings you can change with /set
 """
 
@@ -28,10 +29,13 @@ class CommandHandler:
     """Parses and executes the control commands."""
 
     def __init__(self, config: Config, state: RuntimeState,
-                 runtime: Optional[Callable[[], Dict[str, Any]]] = None):
+                 runtime: Optional[Callable[[], Dict[str, Any]]] = None,
+                 journal: Optional[Callable[[int], List[Dict[str, Any]]]] = None):
         self.config = config
         self.state = state
         self.runtime = runtime or (lambda: {})
+        #: optional callable returning the last N journal rows (for /alerts)
+        self.journal = journal
 
     # -- entry point --------------------------------------------------------
     def handle(self, text: str, chat_id: Optional[int]) -> Optional[str]:
@@ -58,6 +62,8 @@ class CommandHandler:
             return self._toggle(args)
         if command == "/set":
             return self._set(args)
+        if command == "/alerts":
+            return self._alerts(args)
         return f"Unknown command {command}. Try /help"
 
     # -- helpers ------------------------------------------------------------
@@ -116,6 +122,34 @@ class CommandHandler:
         self.state.set(path, value)
         self._apply_to_config(path, value)
         return f"{asset}: {name} = {value} (saved)."
+
+    def _alerts(self, args: List[str]) -> str:
+        """Show the most recent alerts from the CSV journal."""
+        count = 10
+        if args:
+            try:
+                count = max(1, min(50, int(args[0])))
+            except ValueError:
+                return f"'{args[0]}' is not a number."
+        if self.journal is None:
+            return "The alert journal is not available."
+        rows = self.journal(count) or []
+        if not rows:
+            return "No alerts in the journal yet."
+        lines = [f"Last {len(rows)} alert(s):"]
+        for row in rows:
+            stamp = str(row.get("timestamp", ""))[-8:]
+            asset = str(row.get("asset", ""))
+            setup = str(row.get("setup", ""))
+            direction = str(row.get("direction", ""))
+            entry = row.get("entry_price", "")
+            outcome = row.get("final_outcome", "")
+            pnl = row.get("pnl_cents", "")
+            pnl_text = f", pnl {pnl}c" if pnl not in ("", None) else ""
+            lines.append(
+                f"  {stamp} {asset} {setup} {direction} @{entry}c -> {outcome}{pnl_text}"
+            )
+        return "\n".join(lines)
 
     def _apply_to_config(self, path: str, value: Any) -> None:
         """Apply a persisted override to the live config object."""

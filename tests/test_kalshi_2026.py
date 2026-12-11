@@ -1,0 +1,183 @@
+"""Tests for the 2026 Kalshi payload, the order book and the request signer.
+
+The market fixture below is the shape the current API returns: ISO-8601
+timestamps, dollar-string prices, ``floor_strike`` as the target, ``volume_fp``
+as the volume and no ``series_ticker`` in the market object.
+"""
+
+from __future__ import annotations
+
+import unittest
+
+from kalshi_alerts.kalshi import (KalshiReadOnlyError, OrderBook, parse_market,
+                                   parse_target_price, quote_cents, to_cents,
+                                   normalize_proxy)
+
+NEW_PAYLOAD = {
+    "ticker": "KXSILVER15M-26DEC110645-45",
+    "event_ticker": "KXSILVER15M-26DEC110645",
+    "title": "Silver 15 minute",
+    "yes_sub_title": "Target Price: $44.122",
+    "no_sub_title": "Target Price: $44.122",
+    "floor_strike": 44.122,
+    "open_time": "2026-12-11T19:30:00Z",
+    "close_time": "2026-12-11T19:45:00Z",
+    "yes_bid_dollars": "0.8500",
+    "yes_ask_dollars": "0.8600",
+    "no_bid_dollars": "0.1300",
+    "no_ask_dollars": "0.1400",
+    "last_price_dollars": "0.8550",
+    "volume_fp": "1284.0",
+    "status": "active",
+}
+
+OLD_PAYLOAD = {
+    "ticker": "KXGOLD15M-26NOV091115-15",
+    "series_ticker": "KXGOLD15M",
+    "target_price": 3721.66,
+    "open_time": 1_700_000_000,
+    "close_time": 1_700_000_900,
+    "yes_bid": 74,
+    "yes_ask": 76,
+    "no_bid": 24,
+    "no_ask": 26,
+    "volume": 42,
+}
+
+
+class QuoteNormalisationTests(unittest.TestCase):
+    def test_dollar_strings_become_cents(self):
+        self.assertEqual(to_cents("0.5600"), 56)
+        self.assertEqual(to_cents(0.56), 56)
+        self.assertEqual(to_cents("56"), 56)
+        self.assertEqual(to_cents(56), 56)
+
+    def test_zero_means_no_quote_not_free(self):
+        """A 0.0000 quote means "no market here" - it must not look like 0c."""
+        self.assertEqual(to_cents("0.0000"), 0)
+        self.assertIsNone(quote_cents("0.0000"))
+        self.assertIsNone(quote_cents(0))
+        self.assertIsNone(quote_cents(None))
+        self.assertEqual(quote_cents("0.0100"), 1)
+
+
+class TargetPriceTests(unittest.TestCase):
+    def test_floor_strike_is_used(self):
+        self.assertAlmostEqual(parse_target_price(NEW_PAYLOAD), 44.122, places=6)
+
+    def test_subtitle_is_used_as_a_fallback(self):
+        payload = dict(NEW_PAYLOAD)
+        payload.pop("floor_strike")
+        self.assertAlmostEqual(parse_target_price(payload), 44.122, places=6)
+
+    def test_old_payload_still_works(self):
+        self.assertAlmostEqual(parse_target_price(OLD_PAYLOAD), 3721.66, places=6)
+
+    def test_nothing_found_returns_none(self):
+        self.assertIsNone(parse_target_price({"ticker": "x"}))
+
+
+class MarketParsingTests(unittest.TestCase):
+    def test_new_payload_is_parsed(self):
+        snap = parse_market(NEW_PAYLOAD, "KXSILVER15M", now=1_700_000_000.0)
+        self.assertEqual(snap.ticker, "KXSILVER15M-26DEC110645-45")
+        # The series ticker is injected: the market object no longer carries it.
+        self.assertEqual(snap.series_ticker, "KXSILVER15M")
+        self.assertAlmostEqual(snap.target_price or 0, 44.122, places=6)
+        self.assertEqual(snap.yes_bid, 85)
+        self.assertEqual(snap.yes_ask, 86)
+        self.assertEqual(snap.no_bid, 13)
+        self.assertEqual(snap.no_ask, 14)
+        self.assertEqual(snap.volume, 1284)
+        # ISO-8601 timestamps
+        self.assertAlmostEqual(snap.close_time or 0, 1_797_018_300.0, places=0)
+
+    def test_old_payload_is_parsed(self):
+        snap = parse_market(OLD_PAYLOAD, "KXGOLD15M", now=1_700_000_000.0)
+        self.assertEqual(snap.series_ticker, "KXGOLD15M")
+        self.assertAlmostEqual(snap.target_price or 0, 3721.66, places=6)
+        self.assertEqual(snap.yes_ask, 76)
+        self.assertEqual(snap.volume, 42)
+        self.assertEqual(snap.close_time, 1_700_000_900.0)
+
+
+class OrderBookTests(unittest.TestCase):
+    def test_asks_are_derived_from_the_other_side_bid(self):
+        """Kalshi publishes bids on both sides: yes_ask = 100 - best no bid."""
+        book = OrderBook()
+        book.apply_snapshot({"yes": [[0.86, 100]], "no": [[0.13, 50]]})
+        self.assertEqual(book.yes_bid(), 86)
+        self.assertEqual(book.no_bid(), 13)
+        self.assertEqual(book.yes_ask(), 87)
+        self.assertEqual(book.no_ask(), 14)
+
+    def test_delta_updates_and_removes_levels(self):
+        book = OrderBook()
+        book.apply_delta(0.50, "yes", 10)
+        self.assertEqual(book.yes_bid(), 50)
+        book.apply_delta(0.50, "yes", 0)     # size 0 removes the level
+        self.assertIsNone(book.yes_bid())
+
+
+class ProxyTests(unittest.TestCase):
+    def test_typo_is_corrected(self):
+        self.assertEqual(normalize_proxy("sock5://127.0.0.1:1080"), "socks5://127.0.0.1:1080")
+
+    def test_empty_values_mean_no_proxy(self):
+        self.assertIsNone(normalize_proxy(""))
+        self.assertIsNone(normalize_proxy(None))
+        self.assertIsNone(normalize_proxy("not-a-url"))
+
+
+class ReadOnlyGuardTests(unittest.TestCase):
+    def test_trading_endpoints_are_blocked(self):
+        import asyncio
+
+        from kalshi_alerts.kalshi import KalshiClient
+
+        client = KalshiClient()
+
+        async def call(path):
+            await client._request(path, {})
+
+        with self.assertRaises(KalshiReadOnlyError):
+            asyncio.run(call("/orders"))
+        with self.assertRaises(KalshiReadOnlyError):
+            asyncio.run(call("/portfolio/positions"))
+
+    def test_unknown_endpoints_are_blocked(self):
+        import asyncio
+
+        from kalshi_alerts.kalshi import KalshiClient
+
+        client = KalshiClient()
+
+        async def call(path):
+            await client._request(path, {})
+
+        with self.assertRaises(KalshiReadOnlyError):
+            asyncio.run(call("/some/new/endpoint"))
+
+
+class SignerTests(unittest.TestCase):
+    def test_signed_headers_have_the_expected_shape(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        from kalshi_alerts.kalshi import KalshiSigner
+
+        key = ed25519.Ed25519PrivateKey.generate()
+        pem = key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ).decode("utf-8")
+        signer = KalshiSigner("key-id", pem)
+        headers = signer.headers("GET", "/trade-api/ws/v2")
+        self.assertEqual(headers["KALSHI-ACCESS-KEY"], "key-id")
+        self.assertTrue(headers["KALSHI-ACCESS-SIGNATURE"])
+        self.assertTrue(headers["KALSHI-ACCESS-TIMESTAMP"].isdigit())
+
+
+if __name__ == "__main__":
+    unittest.main()
